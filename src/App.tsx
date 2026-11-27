@@ -1,0 +1,4059 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { 
+  Printer, 
+  FileDown, 
+  Send, 
+  Mic, 
+  MicOff, 
+  FileText, 
+  UserPlus, 
+  Trash2, 
+  Save, 
+  Users, 
+  Check, 
+  RotateCcw, 
+  Eye, 
+  Calendar, 
+  ShieldCheck,
+  AlertCircle,
+  Search,
+  X,
+  BookmarkCheck,
+  Settings,
+  Upload,
+  PenTool,
+  Clock,
+  ChevronLeft,
+  ChevronRight,
+  LogOut,
+  Pencil,
+  Database,
+  Download,
+  Lock
+} from 'lucide-react';
+import jsPDF from 'jspdf';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
+import {
+  supabase,
+  UserRole,
+  SupabasePatientRow,
+  SupabaseReportRow,
+  splitFullName,
+  joinFullName,
+} from './supabase';
+import AuthScreen from './AuthScreen';
+import {
+  StoredPinRecord,
+  createPinRecord,
+  decryptPinRecord,
+  verifyPinAgainstRecord,
+} from './securityCrypto';
+
+// --- INTERFACES ---
+interface DoctorSignature {
+  dataUrl: string;
+  width: number;
+  height: number;
+  fileName: string;
+  updatedAt: string;
+}
+interface SavedReport {
+  id: string;
+  visitDate: string;
+  text: string;
+  clinicalNotes?: string;
+  savedAt: string;
+}
+
+interface Patient {
+  id: string;
+  fullName: string;
+  fiscalCode: string;
+  birthDate?: string;
+  phone?: string;
+  notes?: string;
+  savedReports?: SavedReport[];
+}
+
+type BackupFrequency = '7d' | '30d';
+
+interface LocalBackupEntry {
+  id: string;
+  createdAt: string;
+  patientCount: number;
+  reportCount: number;
+  csvContent: string;
+}
+
+const BACKUP_INTERVAL_MS: Record<BackupFrequency, number> = {
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
+};
+
+const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minuti di inattività
+
+const escapeCsvField = (value: string): string => {
+  const str = String(value ?? '');
+  if (/[";\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
+
+const buildClinicalCsvBackup = (patientsList: Patient[]) => {
+  const totalReports = patientsList.reduce(
+    (sum, p) => sum + (p.savedReports ? p.savedReports.length : 0),
+    0
+  );
+
+  const csvHeader = [
+    'ID Paziente',
+    'Nome e Cognome',
+    'Codice Fiscale',
+    'Data di Nascita',
+    'Telefono',
+    'Note Cliniche Paziente',
+    'ID Referto',
+    'Data Visita',
+    'Testo Referto',
+    'Note Cliniche Visita',
+    'Data Salvataggio Referto',
+  ]
+    .map(escapeCsvField)
+    .join(';');
+
+  const csvRows: string[] = [csvHeader];
+  patientsList.forEach((p) => {
+    const reports = p.savedReports || [];
+    if (reports.length === 0) {
+      csvRows.push(
+        [
+          p.id,
+          p.fullName,
+          p.fiscalCode,
+          p.birthDate || '',
+          p.phone || '',
+          p.notes || '',
+          '',
+          '',
+          '',
+          '',
+          '',
+        ]
+          .map(escapeCsvField)
+          .join(';')
+      );
+    } else {
+      reports.forEach((r) => {
+        csvRows.push(
+          [
+            p.id,
+            p.fullName,
+            p.fiscalCode,
+            p.birthDate || '',
+            p.phone || '',
+            p.notes || '',
+            r.id,
+            r.visitDate,
+            r.text,
+            r.clinicalNotes || '',
+            r.savedAt,
+          ]
+            .map(escapeCsvField)
+            .join(';')
+        );
+      });
+    }
+  });
+
+  return {
+    patientCount: patientsList.length,
+    reportCount: totalReports,
+    csvContent: `\uFEFF${csvRows.join('\r\n')}`,
+  };
+};
+
+const downloadTextFile = (content: string, filename: string, mimeType: string) => {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+};
+
+const PATIENT_META_STORAGE_KEY = 'marvelli_patient_meta_v1';
+
+interface PatientExtraMeta {
+  birthDate?: string;
+  notes?: string;
+}
+
+const loadAllPatientMeta = (): Record<string, PatientExtraMeta> => {
+  try {
+    const raw = localStorage.getItem(PATIENT_META_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+
+const savePatientMeta = (patientId: string, birthDate: string, notes: string) => {
+  try {
+    const current = loadAllPatientMeta();
+    if (!birthDate && !notes) {
+      delete current[patientId];
+    } else {
+      current[patientId] = { birthDate, notes };
+    }
+    localStorage.setItem(PATIENT_META_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // ignore
+  }
+};
+
+const removePatientMeta = (patientId: string) => {
+  try {
+    const current = loadAllPatientMeta();
+    delete current[patientId];
+    localStorage.setItem(PATIENT_META_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // ignore
+  }
+};
+
+const parseReportMeta = (row: SupabaseReportRow): { visitDate: string; clinicalNotes: string } => {
+  const fallbackDate =
+    typeof row.created_at === 'string' && row.created_at.length >= 10
+      ? row.created_at.slice(0, 10)
+      : new Date().toISOString().split('T')[0];
+  if (row.template_used && row.template_used.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(row.template_used) as {
+        visitDate?: string;
+        clinicalNotes?: string;
+      };
+      return {
+        visitDate:
+          typeof parsed.visitDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.visitDate)
+            ? parsed.visitDate
+            : fallbackDate,
+        clinicalNotes: typeof parsed.clinicalNotes === 'string' ? parsed.clinicalNotes : '',
+      };
+    } catch {
+      // fall through
+    }
+  }
+  return {
+    visitDate: fallbackDate,
+    clinicalNotes: '',
+  };
+};
+
+// Converte eventuale formato ISO YYYY-MM-DD in formato italiano GG/MM/AAAA
+const toItalianSlashDate = (val?: string): string => {
+  if (!val) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+    const [y, m, d] = val.split('-');
+    return `${d}/${m}/${y}`;
+  }
+  return val;
+};
+
+// Formatta data visita per i nodi compatti della timeline visiva
+const formatTimelineDateParts = (val?: string): { day: string; monthYear: string; slash: string } => {
+  if (!val) return { day: '--', monthYear: 'Data n.d.', slash: '--/--/----' };
+  const slash = toItalianSlashDate(val);
+  try {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      const [y, m, d] = val.split('-').map((n) => parseInt(n, 10));
+      const dt = new Date(y, m - 1, d);
+      if (!isNaN(dt.getTime())) {
+        const monthShort = dt.toLocaleDateString('it-IT', { month: 'short' }).replace('.', '');
+        const capMonth = monthShort.charAt(0).toUpperCase() + monthShort.slice(1);
+        return {
+          day: String(d).padStart(2, '0'),
+          monthYear: `${capMonth} ${y}`,
+          slash,
+        };
+      }
+    }
+  } catch {
+    // fallback
+  }
+  return { day: slash.slice(0, 2) || '--', monthYear: slash, slash };
+};
+
+export default function App() {
+  // --- STATO AUTENTICAZIONE E RUOLO SUPABASE ---
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authUser, setAuthUser] = useState<SupabaseUser | null>(null);
+  const [roleReady, setRoleReady] = useState<boolean>(false);
+  const [userRole, setUserRole] = useState<UserRole>('segreteria');
+  const [roleError, setRoleError] = useState<string | null>(null);
+  const [roleRetryTick, setRoleRetryTick] = useState<number>(0);
+  const isMedico = userRole === 'medico';
+
+  // --- STATO APPLICATIVO (sincronizzato con Supabase) ---
+  const [patientDocs, setPatientDocs] = useState<Patient[]>([]);
+  const [reportsByPatient, setReportsByPatient] = useState<Record<string, SavedReport[]>>({});
+  const patients = useMemo<Patient[]>(
+    () =>
+      patientDocs.map((p) => ({
+        ...p,
+        savedReports: reportsByPatient[p.id] || [],
+      })),
+    [patientDocs, reportsByPatient]
+  );
+
+  const [selectedPatientId, setSelectedPatientId] = useState<string>('');
+
+  // Dati Anagrafici Correnti
+  const [patientName, setPatientName] = useState<string>('');
+  const [patientFiscalCode, setPatientFiscalCode] = useState<string>('');
+  const [patientBirthDate, setPatientBirthDate] = useState<string>('');
+  const [patientPhone, setPatientPhone] = useState<string>('');
+  const [patientClinicalNotes, setPatientClinicalNotes] = useState<string>('');
+
+  // Data Visita (default: oggi nel formato AAAA-MM-GG)
+  const [visitDate, setVisitDate] = useState<string>(() => {
+    const today = new Date();
+    return today.toISOString().split('T')[0];
+  });
+
+  // Contenuto del Referto e ID referto salvato attivo (vuoto di default)
+  const [reportText, setReportText] = useState<string>('');
+  const [activeReportId, setActiveReportId] = useState<string>('');
+  const [timelineSelectedId, setTimelineSelectedId] = useState<string>('');
+
+  // Email Segreteria (confermata dall'utente)
+  const secretaryEmail = 'Federicofort90@gmail.com';
+
+  // Stato Dettatura Vocale
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [speechSupported, setSpeechSupported] = useState<boolean>(true);
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const recognitionRef = useRef<any>(null);
+
+  // Ricerca Rubrica Pazienti
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+
+  // Modali (Impostazioni / Storico Visite / Pazienti)
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [showHistoryModal, setShowHistoryModal] = useState<boolean>(false);
+  const [showPatientsModal, setShowPatientsModal] = useState<boolean>(false);
+  const [directorySearch, setDirectorySearch] = useState<string>('');
+  const [directoryPatientId, setDirectoryPatientId] = useState<string>('');
+  const [directoryReportId, setDirectoryReportId] = useState<string>('');
+  const [isDirectoryReportOpen, setIsDirectoryReportOpen] = useState<boolean>(false);
+  const [isEditingDirectoryPatient, setIsEditingDirectoryPatient] = useState<boolean>(false);
+  const [dirEditName, setDirEditName] = useState<string>('');
+  const [dirEditFiscalCode, setDirEditFiscalCode] = useState<string>('');
+  const [dirEditBirthDate, setDirEditBirthDate] = useState<string>('');
+  const [dirEditPhone, setDirEditPhone] = useState<string>('');
+  const [dirEditNotes, setDirEditNotes] = useState<string>('');
+  const [confirmDirectoryDeleteId, setConfirmDirectoryDeleteId] = useState<string>('');
+  const signatureInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Firma autografa del medico sincronizzata su Firestore
+  const [doctorSignature, setDoctorSignature] = useState<DoctorSignature | null>(null);
+
+  // Backup locale periodico dei dati clinici (CSV)
+  const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
+  const [backupFrequency, setBackupFrequency] = useState<BackupFrequency>('7d');
+  const patientsRef = useRef<Patient[]>(patients);
+  patientsRef.current = patients;
+
+  // Account: Modifica Email e Password in Impostazioni
+  const [newAccountEmail, setNewAccountEmail] = useState<string>('');
+  const [emailConfirmPassword, setEmailConfirmPassword] = useState<string>('');
+  const [emailChangeLoading, setEmailChangeLoading] = useState<boolean>(false);
+  const [emailChangeStatus, setEmailChangeStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const [oldAccountPassword, setOldAccountPassword] = useState<string>('');
+  const [newAccountPassword, setNewAccountPassword] = useState<string>('');
+  const [confirmNewAccountPassword, setConfirmNewAccountPassword] = useState<string>('');
+  const [passwordChangeLoading, setPasswordChangeLoading] = useState<boolean>(false);
+  const [passwordChangeStatus, setPasswordChangeStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Sicurezza: Blocco Schermo con PIN (30 minuti, default 1122)
+  const [pinRecord, setPinRecord] = useState<StoredPinRecord | null>(null);
+  const [isScreenLocked, setIsScreenLocked] = useState<boolean>(false);
+  const [pinInput, setPinInput] = useState<string>('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [newPinSettingInput, setNewPinSettingInput] = useState<string>('');
+  const [isChangingPin, setIsChangingPin] = useState<boolean>(false);
+  const [pinChangePassword, setPinChangePassword] = useState<string>('');
+  const [pinChangeLoading, setPinChangeLoading] = useState<boolean>(false);
+  const [pinChangeError, setPinChangeError] = useState<string | null>(null);
+  const [showRevealPinForm, setShowRevealPinForm] = useState<boolean>(false);
+  const [pinRevealPassword, setPinRevealPassword] = useState<string>('');
+  const [pinRevealLoading, setPinRevealLoading] = useState<boolean>(false);
+  const [pinRevealError, setPinRevealError] = useState<string | null>(null);
+  const [revealedPin, setRevealedPin] = useState<string | null>(null);
+  const lastActivityAtRef = useRef<number>(Date.now());
+
+  // Feedback Operazioni
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [showPreviewModal, setShowPreviewModal] = useState<boolean>(false);
+  const [printBlockedHint, setPrintBlockedHint] = useState<boolean>(false);
+  const [confirmAction, setConfirmAction] = useState<'delete' | 'clear' | null>(null);
+  const logoDataUrlRef = useRef<string | null>(null);
+
+  // 1. Ascolta lo stato di autenticazione Supabase (senza chiamate DB dentro onAuthStateChange)
+  useEffect(() => {
+    let active = true;
+
+    const resetSessionState = () => {
+      setPatientDocs([]);
+      setReportsByPatient({});
+      setDoctorSignature(null);
+      setSelectedPatientId('');
+      setActiveReportId('');
+      setTimelineSelectedId('');
+      setPatientName('');
+      setPatientFiscalCode('');
+      setPatientBirthDate('');
+      setPatientPhone('');
+      setPatientClinicalNotes('');
+      setShowSettingsModal(false);
+      setShowHistoryModal(false);
+      setShowPatientsModal(false);
+      setDirectorySearch('');
+      setDirectoryPatientId('');
+      setDirectoryReportId('');
+      setIsDirectoryReportOpen(false);
+      setIsEditingDirectoryPatient(false);
+      setConfirmDirectoryDeleteId('');
+      setLocalBackups([]);
+      setNewAccountEmail('');
+      setEmailConfirmPassword('');
+      setEmailChangeStatus(null);
+      setOldAccountPassword('');
+      setNewAccountPassword('');
+      setConfirmNewAccountPassword('');
+      setPasswordChangeStatus(null);
+      setPinRecord(null);
+      setIsScreenLocked(false);
+      setPinInput('');
+      setPinError(null);
+      setNewPinSettingInput('');
+      setIsChangingPin(false);
+      setPinChangePassword('');
+      setPinChangeLoading(false);
+      setPinChangeError(null);
+      setShowRevealPinForm(false);
+      setPinRevealPassword('');
+      setPinRevealLoading(false);
+      setPinRevealError(null);
+      setRevealedPin(null);
+      setUserRole('segreteria');
+      setRoleError(null);
+      setRoleReady(true);
+    };
+
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      const sessionUser = data.session?.user ?? null;
+      setAuthUser(sessionUser);
+      if (!sessionUser) {
+        resetSessionState();
+      }
+      setAuthReady(true);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active) return;
+      const nextUser = session?.user ?? null;
+      setAuthUser((prev) => {
+        if (!nextUser) return null;
+        if (prev?.id === nextUser.id && prev?.email === nextUser.email) {
+          return prev;
+        }
+        return nextUser;
+      });
+      if (!nextUser) {
+        resetSessionState();
+      }
+      setAuthReady(true);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  // 2. Legge il ruolo dell'utente autenticato da public.profiles (where id = user.id)
+  useEffect(() => {
+    if (!authReady) return;
+    if (!authUser) {
+      setRoleError(null);
+      setUserRole('segreteria');
+      setRoleReady(true);
+      return;
+    }
+
+    let cancelled = false;
+    setRoleReady(false);
+    setRoleError(null);
+
+    const parseRoleValue = (val: unknown): UserRole | null => {
+      const normalized = String(val ?? '').trim().toLowerCase();
+      if (normalized === 'medico' || normalized === 'assistente' || normalized === 'segreteria') {
+        return normalized;
+      }
+      return null;
+    };
+
+    const fetchUserRole = async () => {
+      let lastErr: unknown = null;
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise((res) => window.setTimeout(res, 250 * attempt));
+        }
+        if (cancelled) return;
+
+        try {
+          const { data: profileData, error: profileErr } = await supabase
+            .from('profiles')
+            .select('id, email, full_name, role')
+            .eq('id', authUser.id)
+            .maybeSingle();
+
+          if (profileErr) {
+            lastErr = profileErr;
+            continue;
+          }
+
+          const parsed = parseRoleValue(profileData?.role);
+          if (parsed) {
+            if (!cancelled) {
+              setUserRole(parsed);
+              setRoleError(null);
+              setRoleReady(true);
+            }
+            return;
+          }
+
+          if (authUser.email) {
+            const { data: byEmailData, error: byEmailErr } = await supabase
+              .from('profiles')
+              .select('id, email, full_name, role')
+              .ilike('email', authUser.email)
+              .maybeSingle();
+
+            if (!byEmailErr) {
+              const parsedByEmail = parseRoleValue(byEmailData?.role);
+              if (parsedByEmail) {
+                if (!cancelled) {
+                  setUserRole(parsedByEmail);
+                  setRoleError(null);
+                  setRoleReady(true);
+                }
+                return;
+              }
+            }
+          }
+
+          if (!cancelled) {
+            setUserRole('segreteria');
+            setRoleError(null);
+            setRoleReady(true);
+          }
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!cancelled) {
+        setRoleError(
+          lastErr
+            ? 'Impossibile leggere il profilo utente da Supabase. Riprova.'
+            : null
+        );
+        setUserRole('segreteria');
+        setRoleReady(true);
+      }
+    };
+
+    fetchUserRole();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, authUser?.id, roleRetryTick]);
+
+  // Carica impostazioni, cronologia backup, firma (per medico) e PIN di blocco (default 1122)
+  useEffect(() => {
+    if (!authReady || !authUser || !roleReady || roleError) return;
+    const uid = authUser.id;
+    let cancelled = false;
+
+    const loadUserLocalState = async () => {
+      try {
+        if (isMedico) {
+          const savedFreq = localStorage.getItem(`marvelli_backup_freq_${uid}`);
+          if (savedFreq === '7d' || savedFreq === '30d') {
+            setBackupFrequency(savedFreq);
+          } else {
+            setBackupFrequency('7d');
+          }
+          const savedList = localStorage.getItem(`marvelli_clinical_backups_${uid}`);
+          if (savedList) {
+            const parsed = JSON.parse(savedList);
+            if (Array.isArray(parsed)) {
+              setLocalBackups(parsed);
+            }
+          }
+
+          const savedSigRaw =
+            localStorage.getItem(`marvelli_doctor_signature_${uid}`) ||
+            localStorage.getItem('marvelli_doctor_signature_v1');
+          if (savedSigRaw) {
+            const parsedSig = JSON.parse(savedSigRaw) as DoctorSignature;
+            if (parsedSig?.dataUrl && !cancelled) {
+              setDoctorSignature(parsedSig);
+            }
+          } else if (!cancelled) {
+            setDoctorSignature(null);
+          }
+        } else if (!cancelled) {
+          setDoctorSignature(null);
+          setLocalBackups([]);
+        }
+
+        let loadedPin: StoredPinRecord | null = null;
+        const savedPinRaw = localStorage.getItem(`marvelli_pin_record_${uid}`);
+        if (savedPinRaw) {
+          const parsedPin = JSON.parse(savedPinRaw) as StoredPinRecord;
+          if (parsedPin?.salt && parsedPin?.hash) {
+            loadedPin = parsedPin;
+          }
+        }
+
+        // Se non esiste ancora un PIN salvato, imposta automaticamente il PIN di default 1122
+        if (!loadedPin) {
+          loadedPin = await createPinRecord('1122', true, uid);
+          try {
+            localStorage.setItem(`marvelli_pin_record_${uid}`, JSON.stringify(loadedPin));
+          } catch {
+            // ignore
+          }
+        } else if (loadedPin.isDefault && !loadedPin.encPin) {
+          loadedPin = await createPinRecord('1122', true, uid);
+          try {
+            localStorage.setItem(`marvelli_pin_record_${uid}`, JSON.stringify(loadedPin));
+          } catch {
+            // ignore
+          }
+        }
+
+        if (!cancelled) {
+          setPinRecord(loadedPin);
+          const lockedFlag = localStorage.getItem(`marvelli_screen_locked_${uid}`);
+          setIsScreenLocked(lockedFlag === 'true');
+          lastActivityAtRef.current = Date.now();
+        }
+      } catch {
+        // ignora errori di lettura localStorage
+      }
+    };
+
+    loadUserLocalState();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, authUser?.id, roleReady, roleError, isMedico]);
+
+  // Monitora l'inattività (30 minuti) e blocca automaticamente lo schermo se il PIN è attivo
+  useEffect(() => {
+    if (!authReady || !authUser || !pinRecord || isScreenLocked) {
+      return;
+    }
+    const uid = authUser.id;
+    lastActivityAtRef.current = Date.now();
+
+    const triggerLock = () => {
+      if (recognitionRef.current && isRecording) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+        setIsRecording(false);
+      }
+      setPinInput('');
+      setPinError(null);
+      setIsChangingPin(false);
+      setNewPinSettingInput('');
+      setPinChangePassword('');
+      setPinChangeError(null);
+      setShowRevealPinForm(false);
+      setPinRevealPassword('');
+      setPinRevealError(null);
+      setRevealedPin(null);
+      setIsScreenLocked(true);
+      try {
+        localStorage.setItem(`marvelli_screen_locked_${uid}`, 'true');
+      } catch {
+        // ignore
+      }
+    };
+
+    let timerId = window.setTimeout(triggerLock, INACTIVITY_TIMEOUT_MS);
+
+    const resetInactivityTimer = () => {
+      lastActivityAtRef.current = Date.now();
+      window.clearTimeout(timerId);
+      timerId = window.setTimeout(triggerLock, INACTIVITY_TIMEOUT_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        if (Date.now() - lastActivityAtRef.current >= INACTIVITY_TIMEOUT_MS) {
+          triggerLock();
+        }
+      }
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click',
+    ];
+    activityEvents.forEach((evt) =>
+      window.addEventListener(evt, resetInactivityTimer, { passive: true })
+    );
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.clearTimeout(timerId);
+      activityEvents.forEach((evt) => window.removeEventListener(evt, resetInactivityTimer));
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [authReady, authUser?.id, pinRecord, isScreenLocked, isRecording]);
+
+  const persistLocalBackupEntry = (uid: string, list: Patient[]) => {
+    const payload = buildClinicalCsvBackup(list);
+    const entry: LocalBackupEntry = {
+      id: `bkp-${Date.now()}`,
+      createdAt: new Date().toISOString(),
+      ...payload,
+    };
+
+    setLocalBackups((prev) => {
+      const next = [entry, ...prev].slice(0, 10);
+      try {
+        localStorage.setItem(`marvelli_clinical_backups_${uid}`, JSON.stringify(next));
+      } catch {
+        // Se supera la quota localStorage, conserva solo i 3 backup più recenti
+        const trimmed = next.slice(0, 3);
+        try {
+          localStorage.setItem(`marvelli_clinical_backups_${uid}`, JSON.stringify(trimmed));
+        } catch {
+          // ignore
+        }
+        return trimmed;
+      }
+      return next;
+    });
+  };
+
+  // Esecuzione automatica del backup periodico (CSV) salvato in Impostazioni (solo Medico)
+  useEffect(() => {
+    if (!authReady || !authUser || !roleReady || !isMedico || patientDocs.length === 0) return;
+
+    const uid = authUser.id;
+    const runCheckIfDue = () => {
+      try {
+        const raw = localStorage.getItem(`marvelli_clinical_backups_${uid}`);
+        const existing: LocalBackupEntry[] = raw ? JSON.parse(raw) : [];
+        const latestTime = existing[0]?.createdAt ? new Date(existing[0].createdAt).getTime() : 0;
+        const intervalMs = BACKUP_INTERVAL_MS[backupFrequency];
+        if (!latestTime || Date.now() - latestTime >= intervalMs) {
+          persistLocalBackupEntry(uid, patientsRef.current);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const initialTimer = window.setTimeout(runCheckIfDue, 1500);
+    const periodicTimer = window.setInterval(runCheckIfDue, 5 * 60 * 1000);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [authReady, authUser?.id, roleReady, isMedico, patientDocs.length, backupFrequency]);
+
+  // Carica pazienti e referti dalle tabelle public.patients e public.reports su Supabase
+  useEffect(() => {
+    if (!authReady || !authUser || !roleReady || roleError) return;
+
+    let isCancelled = false;
+
+    const loadSupabaseClinicalData = async () => {
+      try {
+        const { data: patientRows, error: patientsErr } = await supabase
+          .from('patients')
+          .select('id, first_name, last_name, tax_code, phone, email, created_at');
+
+        if (!isCancelled) {
+          if (patientsErr) {
+            setPatientDocs([]);
+            if (isMedico || userRole === 'assistente') {
+              showNotification('Errore durante il caricamento dei pazienti da Supabase');
+            }
+          } else {
+            const metaMap = loadAllPatientMeta();
+            const mapped: Patient[] = ((patientRows || []) as SupabasePatientRow[]).map((row) => {
+              const extra = metaMap[row.id] || {};
+              return {
+                id: row.id,
+                fullName: joinFullName(row.first_name, row.last_name),
+                fiscalCode: (row.tax_code || '').toUpperCase(),
+                birthDate: toItalianSlashDate(extra.birthDate),
+                phone: row.phone || '',
+                notes: extra.notes || '',
+              };
+            });
+            mapped.sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'));
+            setPatientDocs(mapped);
+          }
+        }
+
+        if (!isMedico) {
+          if (!isCancelled) setReportsByPatient({});
+          return;
+        }
+
+        const { data: reportRows, error: reportsErr } = await supabase
+          .from('reports')
+          .select('id, patient_id, content, template_used, created_at')
+          .order('created_at', { ascending: true });
+
+        if (!isCancelled) {
+          if (reportsErr) {
+            setReportsByPatient({});
+          } else {
+            const grouped: Record<string, SavedReport[]> = {};
+            ((reportRows || []) as SupabaseReportRow[]).forEach((row) => {
+              if (!row.patient_id) return;
+              const meta = parseReportMeta(row);
+              const entry: SavedReport = {
+                id: row.id,
+                visitDate: meta.visitDate,
+                text: row.content || '',
+                clinicalNotes: meta.clinicalNotes,
+                savedAt: row.created_at || new Date().toISOString(),
+              };
+              if (!grouped[row.patient_id]) {
+                grouped[row.patient_id] = [];
+              }
+              grouped[row.patient_id].push(entry);
+            });
+            setReportsByPatient(grouped);
+          }
+        }
+      } catch {
+        // gestito senza bloccare l'interfaccia
+      }
+    };
+
+    loadSupabaseClinicalData();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [authReady, authUser?.id, roleReady, roleError, isMedico, userRole]);
+
+  // Chiude la tendina di ricerca cliccando fuori
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(event.target as Node)) {
+        setIsSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Precarica il logo ufficiale in Data URL per inserirlo nel PDF
+  useEffect(() => {
+    fetch('/assets/aistudio/Logo-Photoroom_fe59010a.png')
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!blob) return;
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === 'string') {
+            logoDataUrlRef.current = reader.result;
+          }
+        };
+        reader.readAsDataURL(blob);
+      })
+      .catch(() => {});
+  }, []);
+
+  // Inizializzazione Web Speech API
+  useEffect(() => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const windowWithSpeech = window as any;
+    const SpeechRecognition = windowWithSpeech.SpeechRecognition || windowWithSpeech.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setSpeechSupported(false);
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = 'it-IT';
+      recognition.continuous = true;
+      recognition.interimResults = false;
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      recognition.onresult = (event: any) => {
+        let transcript = '';
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
+          if (event.results[i].isFinal) {
+            transcript += event.results[i][0].transcript;
+          }
+        }
+
+        if (transcript.trim().length > 0) {
+          setReportText((prev) => {
+            const separator = prev.endsWith('\n') || prev.length === 0 ? '' : ' ';
+            return prev + separator + transcript.trim();
+          });
+          showNotification('Dettatura acquisita');
+        }
+      };
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      recognition.onerror = (event: any) => {
+        console.warn('Speech recognition error:', event.error);
+        if (event.error === 'not-allowed') {
+          setSpeechError('Accesso al microfono non consentito dal browser.');
+        } else if (event.error === 'network') {
+          setSpeechError('Errore di connessione durante la trascrizione.');
+        }
+        setIsRecording(false);
+      };
+
+      recognition.onend = () => {
+        setIsRecording(false);
+      };
+
+      recognitionRef.current = recognition;
+    } catch (err) {
+      console.error('Errore inizializzazione Speech Recognition:', err);
+      setSpeechSupported(false);
+    }
+
+    return () => {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  const showNotification = (msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage((current) => (current === msg ? null : current));
+    }, 3500);
+  };
+
+  // --- GESTIONE FIRMA AUTOGRAFA IN IMPOSTAZIONI (solo Medico) ---
+  const handleSignatureFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !authUser || !isMedico) return;
+
+    if (!file.type.startsWith('image/')) {
+      showNotification('Seleziona un file immagine valido (PNG, JPG o WebP)');
+      return;
+    }
+
+    const uid = authUser.id;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') return;
+      const img = new Image();
+      img.onload = () => {
+        const maxW = 700;
+        const maxH = 350;
+        let targetW = img.naturalWidth || img.width || 400;
+        let targetH = img.naturalHeight || img.height || 150;
+
+        if (targetW > maxW || targetH > maxH) {
+          const scale = Math.min(maxW / targetW, maxH / targetH);
+          targetW = Math.max(1, Math.round(targetW * scale));
+          targetH = Math.max(1, Math.round(targetH * scale));
+        }
+
+        const renderPng = (w: number, h: number): string | null => {
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(img, 0, 0, w, h);
+          return canvas.toDataURL('image/png');
+        };
+
+        let pngDataUrl = renderPng(targetW, targetH);
+        if (!pngDataUrl) {
+          showNotification('Impossibile elaborare immagine della firma');
+          return;
+        }
+
+        let attempts = 0;
+        while (pngDataUrl.length > 440000 && attempts < 4 && targetW > 120 && targetH > 60) {
+          targetW = Math.max(100, Math.round(targetW * 0.72));
+          targetH = Math.max(50, Math.round(targetH * 0.72));
+          const resized = renderPng(targetW, targetH);
+          if (!resized) break;
+          pngDataUrl = resized;
+          attempts += 1;
+        }
+
+        if (pngDataUrl.length > 450000) {
+          showNotification('Immagine troppo grande: usa un file con sfondo più pulito o dimensioni minori');
+          return;
+        }
+
+        const signatureObj: DoctorSignature = {
+          dataUrl: pngDataUrl,
+          width: targetW,
+          height: targetH,
+          fileName: file.name.slice(0, 200) || 'firma.png',
+          updatedAt: new Date().toISOString(),
+        };
+        try {
+          localStorage.setItem(`marvelli_doctor_signature_${uid}`, JSON.stringify(signatureObj));
+          setDoctorSignature(signatureObj);
+          showNotification('Firma autografa salvata con successo');
+        } catch {
+          showNotification('Impossibile salvare la firma nel browser');
+        }
+      };
+      img.onerror = () => {
+        showNotification('Impossibile leggere il file immagine selezionato');
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveSignature = () => {
+    if (!authUser || !isMedico) return;
+    try {
+      localStorage.removeItem(`marvelli_doctor_signature_${authUser.id}`);
+      localStorage.removeItem('marvelli_doctor_signature_v1');
+    } catch {
+      // ignore
+    }
+    setDoctorSignature(null);
+    showNotification('Firma autografa rimossa');
+  };
+
+  // --- GESTIONE RUBRICA PAZIENTI ---
+  const filteredPatients = patients.filter((p) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      p.fullName.toLowerCase().includes(q) ||
+      p.fiscalCode.toLowerCase().includes(q)
+    );
+  });
+
+  const currentPatient = patients.find((p) => p.id === selectedPatientId) || null;
+
+  const sortedPatientVisits: SavedReport[] = currentPatient?.savedReports
+    ? [...currentPatient.savedReports].sort((a, b) => {
+        const byDate = (a.visitDate || '').localeCompare(b.visitDate || '');
+        if (byDate !== 0) return byDate;
+        return (a.savedAt || '').localeCompare(b.savedAt || '');
+      })
+    : [];
+
+  const inspectedTimelineIndex = timelineSelectedId
+    ? sortedPatientVisits.findIndex((r) => r.id === timelineSelectedId)
+    : -1;
+  const inspectedTimelineReport =
+    inspectedTimelineIndex >= 0 ? sortedPatientVisits[inspectedTimelineIndex] : null;
+
+  const handleSelectPatient = (id: string) => {
+    setSelectedPatientId(id);
+    setActiveReportId('');
+    setTimelineSelectedId('');
+    setShowHistoryModal(false);
+    const found = patients.find((p) => p.id === id);
+    if (found) {
+      setPatientName(found.fullName);
+      setPatientFiscalCode(found.fiscalCode);
+      setPatientBirthDate(toItalianSlashDate(found.birthDate));
+      setPatientPhone(found.phone || '');
+      setPatientClinicalNotes(found.notes || '');
+      setSearchQuery('');
+      setIsSearchOpen(false);
+      showNotification(`Paziente "${found.fullName}" caricato`);
+    }
+  };
+
+  const handleBirthDateInput = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 8);
+    let formatted = digits;
+    if (digits.length > 4) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+    } else if (digits.length > 2) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    }
+    setPatientBirthDate(formatted);
+  };
+
+  const handleNewPatient = () => {
+    setSelectedPatientId('');
+    setActiveReportId('');
+    setTimelineSelectedId('');
+    setShowHistoryModal(false);
+    setPatientName('');
+    setPatientFiscalCode('');
+    setPatientBirthDate('');
+    setPatientPhone('');
+    setPatientClinicalNotes('');
+    setSearchQuery('');
+    setIsSearchOpen(false);
+    showNotification('Campi anagrafici pronti per un nuovo paziente');
+  };
+
+  const handleSavePatientToBook = async () => {
+    if (!authUser) return;
+    const trimmedName = patientName.trim().slice(0, 120);
+    if (!trimmedName) {
+      showNotification('Inserisci almeno il Nome e Cognome del paziente');
+      return;
+    }
+
+    const safeFiscal = patientFiscalCode.trim().toUpperCase().slice(0, 16);
+    const safeBirth = patientBirthDate.slice(0, 10);
+    const safePhone = patientPhone.trim().slice(0, 30);
+    const trimmedNotes = patientClinicalNotes.trim().slice(0, 2000);
+    const { first_name, last_name } = splitFullName(trimmedName);
+
+    if (selectedPatientId) {
+      const { data, error } = await supabase
+        .from('patients')
+        .update({
+          first_name,
+          last_name,
+          tax_code: safeFiscal || null,
+          phone: safePhone || null,
+        })
+        .eq('id', selectedPatientId)
+        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .single();
+
+      if (error || !data) {
+        showNotification('Operazione non consentita per il profilo corrente o errore di salvataggio');
+        return;
+      }
+
+      savePatientMeta(data.id, safeBirth, trimmedNotes);
+      setPatientDocs((prev) =>
+        prev
+          .map((p) =>
+            p.id === data.id
+              ? {
+                  id: data.id,
+                  fullName: joinFullName(data.first_name, data.last_name),
+                  fiscalCode: (data.tax_code || '').toUpperCase(),
+                  birthDate: toItalianSlashDate(safeBirth),
+                  phone: data.phone || '',
+                  notes: trimmedNotes,
+                }
+              : p
+          )
+          .sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
+      );
+      showNotification(`Dati di "${trimmedName}" aggiornati in rubrica`);
+    } else {
+      const { data, error } = await supabase
+        .from('patients')
+        .insert({
+          first_name,
+          last_name,
+          tax_code: safeFiscal || null,
+          phone: safePhone || null,
+        })
+        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .single();
+
+      if (error || !data) {
+        showNotification('Operazione non consentita per il profilo corrente o errore di salvataggio');
+        return;
+      }
+
+      savePatientMeta(data.id, safeBirth, trimmedNotes);
+      const createdPatient: Patient = {
+        id: data.id,
+        fullName: joinFullName(data.first_name, data.last_name),
+        fiscalCode: (data.tax_code || '').toUpperCase(),
+        birthDate: toItalianSlashDate(safeBirth),
+        phone: data.phone || '',
+        notes: trimmedNotes,
+      };
+      setPatientDocs((prev) =>
+        [...prev, createdPatient].sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
+      );
+      setSelectedPatientId(data.id);
+      showNotification(`"${trimmedName}" salvato con successo nella rubrica`);
+    }
+  };
+
+  const handleSaveReportToPatient = async () => {
+    if (!authUser || !isMedico) {
+      showNotification('Solo il medico può salvare o modificare referti');
+      return;
+    }
+    const trimmedName = patientName.trim().slice(0, 120);
+    if (!trimmedName) {
+      showNotification('Inserisci almeno Nome e Cognome del paziente prima di salvare il referto');
+      return;
+    }
+    if (!reportText.trim()) {
+      showNotification('Inserisci o detta il testo del referto prima di salvarlo');
+      return;
+    }
+
+    const safeFiscal = patientFiscalCode.trim().toUpperCase().slice(0, 16);
+    const safeBirth = patientBirthDate.slice(0, 10);
+    const safePhone = patientPhone.trim().slice(0, 30);
+    const trimmedNotes = patientClinicalNotes.trim().slice(0, 2000);
+    const safeVisitDate = /^\d{4}-\d{2}-\d{2}$/.test(visitDate)
+      ? visitDate
+      : new Date().toISOString().split('T')[0];
+    const safeText = reportText.slice(0, 20000);
+    const { first_name, last_name } = splitFullName(trimmedName);
+    const templateMetaJson = JSON.stringify({
+      visitDate: safeVisitDate,
+      clinicalNotes: trimmedNotes,
+    });
+
+    let targetPatientId = selectedPatientId;
+
+    if (targetPatientId) {
+      const { data: updatedPatient, error: updErr } = await supabase
+        .from('patients')
+        .update({
+          first_name,
+          last_name,
+          tax_code: safeFiscal || null,
+          phone: safePhone || null,
+        })
+        .eq('id', targetPatientId)
+        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .single();
+
+      if (updErr || !updatedPatient) {
+        showNotification('Errore durante l’aggiornamento del paziente su Supabase');
+        return;
+      }
+      savePatientMeta(updatedPatient.id, safeBirth, trimmedNotes);
+      setPatientDocs((prev) =>
+        prev
+          .map((p) =>
+            p.id === updatedPatient.id
+              ? {
+                  id: updatedPatient.id,
+                  fullName: joinFullName(updatedPatient.first_name, updatedPatient.last_name),
+                  fiscalCode: (updatedPatient.tax_code || '').toUpperCase(),
+                  birthDate: toItalianSlashDate(safeBirth),
+                  phone: updatedPatient.phone || '',
+                  notes: trimmedNotes,
+                }
+              : p
+          )
+          .sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
+      );
+    } else {
+      const { data: insertedPatient, error: insErr } = await supabase
+        .from('patients')
+        .insert({
+          first_name,
+          last_name,
+          tax_code: safeFiscal || null,
+          phone: safePhone || null,
+        })
+        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .single();
+
+      if (insErr || !insertedPatient) {
+        showNotification('Errore durante la creazione del paziente su Supabase');
+        return;
+      }
+      targetPatientId = insertedPatient.id;
+      savePatientMeta(targetPatientId, safeBirth, trimmedNotes);
+      const createdPatient: Patient = {
+        id: insertedPatient.id,
+        fullName: joinFullName(insertedPatient.first_name, insertedPatient.last_name),
+        fiscalCode: (insertedPatient.tax_code || '').toUpperCase(),
+        birthDate: toItalianSlashDate(safeBirth),
+        phone: insertedPatient.phone || '',
+        notes: trimmedNotes,
+      };
+      setPatientDocs((prev) =>
+        [...prev, createdPatient].sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
+      );
+      setSelectedPatientId(targetPatientId);
+    }
+
+    const existingReport = Boolean(
+      activeReportId &&
+        (reportsByPatient[targetPatientId] || []).some((r) => r.id === activeReportId)
+    );
+
+    if (existingReport) {
+      const { data: updatedRep, error: repErr } = await supabase
+        .from('reports')
+        .update({
+          content: safeText,
+          template_used: templateMetaJson,
+        })
+        .eq('id', activeReportId)
+        .select('id, patient_id, content, template_used, created_at')
+        .single();
+
+      if (repErr || !updatedRep) {
+        showNotification('Errore durante l’aggiornamento del referto su Supabase');
+        return;
+      }
+
+      const meta = parseReportMeta(updatedRep as SupabaseReportRow);
+      const savedEntry: SavedReport = {
+        id: updatedRep.id,
+        visitDate: meta.visitDate,
+        text: updatedRep.content || '',
+        clinicalNotes: meta.clinicalNotes,
+        savedAt: updatedRep.created_at || new Date().toISOString(),
+      };
+      setReportsByPatient((prev) => ({
+        ...prev,
+        [targetPatientId]: (prev[targetPatientId] || []).map((r) =>
+          r.id === savedEntry.id ? savedEntry : r
+        ),
+      }));
+      setActiveReportId(savedEntry.id);
+      showNotification(`Referto aggiornato nella scheda di "${trimmedName}"`);
+    } else {
+      const { data: insertedRep, error: repErr } = await supabase
+        .from('reports')
+        .insert({
+          patient_id: targetPatientId,
+          content: safeText,
+          template_used: templateMetaJson,
+        })
+        .select('id, patient_id, content, template_used, created_at')
+        .single();
+
+      if (repErr || !insertedRep) {
+        showNotification('Errore durante il salvataggio del referto su Supabase');
+        return;
+      }
+
+      const meta = parseReportMeta(insertedRep as SupabaseReportRow);
+      const savedEntry: SavedReport = {
+        id: insertedRep.id,
+        visitDate: meta.visitDate,
+        text: insertedRep.content || '',
+        clinicalNotes: meta.clinicalNotes,
+        savedAt: insertedRep.created_at || new Date().toISOString(),
+      };
+      setReportsByPatient((prev) => ({
+        ...prev,
+        [targetPatientId]: [...(prev[targetPatientId] || []), savedEntry],
+      }));
+      setActiveReportId(savedEntry.id);
+      showNotification(`Referto salvato e associato a "${trimmedName}"`);
+    }
+  };
+
+  const handleLoadSavedReport = (report: SavedReport) => {
+    if (!isMedico) return;
+    setReportText(report.text);
+    setVisitDate(report.visitDate);
+    if (report.clinicalNotes !== undefined) {
+      setPatientClinicalNotes(report.clinicalNotes);
+    }
+    setActiveReportId(report.id);
+    setShowHistoryModal(false);
+    showNotification(`Referto del ${formatItalianDate(report.visitDate)} caricato`);
+  };
+
+  const handleStartEditDirectoryPatient = (patient: Patient) => {
+    setDirEditName(patient.fullName);
+    setDirEditFiscalCode(patient.fiscalCode);
+    setDirEditBirthDate(toItalianSlashDate(patient.birthDate));
+    setDirEditPhone(patient.phone || '');
+    setDirEditNotes(patient.notes || '');
+    setIsEditingDirectoryPatient(true);
+  };
+
+  const handleDirBirthDateInput = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 8);
+    let formatted = digits;
+    if (digits.length > 4) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+    } else if (digits.length > 2) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    }
+    setDirEditBirthDate(formatted);
+  };
+
+  const handleSaveDirectoryPatient = async (patientId: string) => {
+    if (!authUser) return;
+    const trimmedName = dirEditName.trim().slice(0, 120);
+    if (!trimmedName) {
+      showNotification('Inserisci almeno il Nome e Cognome del paziente');
+      return;
+    }
+
+    const safeFiscal = dirEditFiscalCode.trim().toUpperCase().slice(0, 16);
+    const safeBirth = dirEditBirthDate.slice(0, 10);
+    const safePhone = dirEditPhone.trim().slice(0, 30);
+    const trimmedNotes = dirEditNotes.trim().slice(0, 2000);
+    const { first_name, last_name } = splitFullName(trimmedName);
+
+    const { data, error } = await supabase
+      .from('patients')
+      .update({
+        first_name,
+        last_name,
+        tax_code: safeFiscal || null,
+        phone: safePhone || null,
+      })
+      .eq('id', patientId)
+      .select('id, first_name, last_name, tax_code, phone, email, created_at')
+      .single();
+
+    if (error || !data) {
+      showNotification('Operazione non consentita per il profilo corrente o errore di aggiornamento');
+      return;
+    }
+
+    savePatientMeta(data.id, safeBirth, trimmedNotes);
+    setPatientDocs((prev) =>
+      prev
+        .map((p) =>
+          p.id === data.id
+            ? {
+                id: data.id,
+                fullName: joinFullName(data.first_name, data.last_name),
+                fiscalCode: (data.tax_code || '').toUpperCase(),
+                birthDate: toItalianSlashDate(safeBirth),
+                phone: data.phone || '',
+                notes: trimmedNotes,
+              }
+            : p
+        )
+        .sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
+    );
+
+    if (selectedPatientId === patientId) {
+      setPatientName(trimmedName);
+      setPatientFiscalCode(safeFiscal);
+      setPatientBirthDate(safeBirth);
+      setPatientPhone(safePhone);
+      setPatientClinicalNotes(trimmedNotes);
+    }
+
+    setIsEditingDirectoryPatient(false);
+    showNotification(`Scheda di "${trimmedName}" aggiornata`);
+  };
+
+  const handleDeleteSavedReport = async (reportId: string, patientIdOverride?: string) => {
+    const targetPatientId = patientIdOverride || selectedPatientId;
+    if (!targetPatientId || !authUser || !isMedico) return;
+
+    const { error } = await supabase.from('reports').delete().eq('id', reportId);
+    if (error) {
+      showNotification('Errore durante l’eliminazione del referto');
+      return;
+    }
+
+    setReportsByPatient((prev) => ({
+      ...prev,
+      [targetPatientId]: (prev[targetPatientId] || []).filter((r) => r.id !== reportId),
+    }));
+    if (activeReportId === reportId) {
+      setActiveReportId('');
+    }
+    if (timelineSelectedId === reportId) {
+      setTimelineSelectedId('');
+    }
+    if (directoryReportId === reportId) {
+      setDirectoryReportId('');
+    }
+    showNotification('Referto rimosso dallo storico del paziente');
+  };
+
+  const deletePatientAndReports = async (targetPatientId: string) => {
+    if (!authUser) return;
+    const p = patients.find((item) => item.id === targetPatientId);
+    if (!p) return;
+
+    const { error } = await supabase.from('patients').delete().eq('id', targetPatientId);
+    if (error) {
+      showNotification('Operazione non consentita per il profilo corrente o errore di eliminazione');
+      return;
+    }
+
+    removePatientMeta(targetPatientId);
+    setPatientDocs((prev) => prev.filter((item) => item.id !== targetPatientId));
+    setReportsByPatient((prev) => {
+      const next = { ...prev };
+      delete next[targetPatientId];
+      return next;
+    });
+    if (selectedPatientId === targetPatientId) {
+      handleNewPatient();
+    }
+    if (directoryPatientId === targetPatientId) {
+      setDirectoryPatientId('');
+      setDirectoryReportId('');
+    }
+    showNotification(`"${p.fullName}" rimosso dalla rubrica`);
+  };
+
+  const handleDeletePatient = async () => {
+    if (!authUser) return;
+    if (!selectedPatientId) {
+      showNotification('Seleziona un paziente da eliminare');
+      return;
+    }
+
+    if (confirmAction !== 'delete') {
+      setConfirmAction('delete');
+      setTimeout(() => {
+        setConfirmAction((prev) => (prev === 'delete' ? null : prev));
+      }, 4000);
+      return;
+    }
+
+    setConfirmAction(null);
+    await deletePatientAndReports(selectedPatientId);
+  };
+
+  const handleDeleteDirectoryPatient = async (targetPatientId: string) => {
+    if (confirmDirectoryDeleteId !== targetPatientId) {
+      setConfirmDirectoryDeleteId(targetPatientId);
+      setTimeout(() => {
+        setConfirmDirectoryDeleteId((prev) => (prev === targetPatientId ? '' : prev));
+      }, 4000);
+      return;
+    }
+    setConfirmDirectoryDeleteId('');
+    await deletePatientAndReports(targetPatientId);
+  };
+
+  // --- GESTIONE TESTO REFERTO ---
+  const handleClearReport = () => {
+    if (reportText.trim().length === 0) return;
+    if (confirmAction !== 'clear') {
+      setConfirmAction('clear');
+      setTimeout(() => {
+        setConfirmAction((prev) => (prev === 'clear' ? null : prev));
+      }, 4000);
+      return;
+    }
+    setConfirmAction(null);
+    setActiveReportId('');
+    setReportText('');
+    showNotification('Area referto svuotata');
+  };
+
+  // --- DETTATURA VOCALE ---
+  const toggleRecording = () => {
+    setSpeechError(null);
+    if (!speechSupported || !recognitionRef.current) {
+      showNotification('La dettatura vocale non è disponibile in questo browser');
+      return;
+    }
+
+    if (isRecording) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      setIsRecording(false);
+      showNotification('Dettatura vocale interrotta');
+    } else {
+      try {
+        recognitionRef.current.start();
+        setIsRecording(true);
+        showNotification('Dettatura avviata: parla al microfono...');
+      } catch (e) {
+        console.warn('Errore avvio recognition:', e);
+        // Spesso accade se già in ascolto
+        setIsRecording(true);
+      }
+    }
+  };
+
+  // Formatta data in formato italiano leggibile (supporta sia GG/MM/AAAA che AAAA-MM-GG)
+  const formatItalianDate = (dateStr: string) => {
+    if (!dateStr) return '';
+    try {
+      if (dateStr.includes('/')) {
+        const parts = dateStr.split('/');
+        if (parts.length === 3 && parts[2].length === 4) {
+          const d = new Date(parseInt(parts[2], 10), parseInt(parts[1], 10) - 1, parseInt(parts[0], 10));
+          if (!isNaN(d.getTime())) {
+            return d.toLocaleDateString('it-IT', { day: '2-digit', month: 'long', year: 'numeric' });
+          }
+        }
+        return dateStr;
+      }
+      const parts = dateStr.split('-');
+      if (parts.length === 3) {
+        const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+        if (!isNaN(d.getTime())) {
+          return d.toLocaleDateString('it-IT', { day: '2-digit', month: 'long', year: 'numeric' });
+        }
+      }
+      return dateStr;
+    } catch {
+      return dateStr;
+    }
+  };
+
+  // --- AZIONI FINALI ---
+  // 1. Stampa Immediata (apre la scheda desktop di anteprima stampa tramite window.print)
+  const handlePrint = () => {
+    let didTriggerBeforePrint = false;
+    const onBeforePrint = () => {
+      didTriggerBeforePrint = true;
+      setPrintBlockedHint(false);
+    };
+
+    window.addEventListener('beforeprint', onBeforePrint, { once: true });
+
+    try {
+      window.print();
+    } catch (err) {
+      console.warn('window.print() bloccato dal contesto:', err);
+    }
+
+    // Se il browser blocca window.print() (es. iframe con restrizioni), apriamo l'anteprima A4 con istruzioni chiare
+    window.setTimeout(() => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      if (!didTriggerBeforePrint) {
+        setPrintBlockedHint(true);
+        setShowPreviewModal(true);
+        showNotification('Anteprima A4 pronta: usa Ctrl+P (Cmd+P) o apri in una nuova scheda per stampare');
+      }
+    }, 350);
+  };
+
+  // 2. Generazione PDF con jsPDF
+  const getPdfFilename = () => {
+    const sanitizedName = (patientName || 'Paziente').trim().replace(/\s+/g, '_');
+    return `Referto_Marvelli_${sanitizedName}_${visitDate}.pdf`;
+  };
+
+  const generateAndSavePDF = (): string | null => {
+    try {
+      const doc = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: 'a4',
+      });
+
+      const pageWidth = 210;
+      const margin = 20;
+      const contentWidth = pageWidth - margin * 2;
+      let currentY = 22;
+
+      // Intestazione Studio Marvelli
+      doc.setFont('times', 'bold');
+      doc.setFontSize(18);
+      doc.setTextColor(29, 44, 67); // Blu Logo #1D2C43
+      doc.text('STUDIO MEDICO MARVELLI', margin, currentY);
+
+      currentY += 6;
+      doc.setFont('times', 'normal');
+      doc.setFontSize(12);
+      doc.setTextColor(174, 146, 96); // Oro Logo #AE9260
+      doc.text('Dott. Marco Marvelli', margin, currentY);
+
+      currentY += 5;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(100, 116, 139); // Grigio ardesia
+      doc.text('Specialista in Dermatologia e Venereologia  |  Viale Ionio 311, Roma', margin, currentY);
+
+      currentY += 4;
+      doc.text('Tel: 06.87182233  |  Codice Fiscale: MRVMRC60H14H501K', margin, currentY);
+
+      // Logo ufficiale Studio Marvelli nell'angolo in alto a destra del PDF
+      if (logoDataUrlRef.current) {
+        doc.addImage(logoDataUrlRef.current, 'PNG', pageWidth - margin - 20, 14, 20, 20);
+      }
+
+      // Linea orizzontale divisoria dorata
+      currentY += 5;
+      doc.setDrawColor(174, 146, 96);
+      doc.setLineWidth(0.6);
+      doc.line(margin, currentY, pageWidth - margin, currentY);
+
+      // Box Dati Paziente (+ Note Cliniche opzionali)
+      currentY += 8;
+      const trimmedNotesPdf = patientClinicalNotes.trim();
+      const splitNotesPdf = trimmedNotesPdf
+        ? doc.splitTextToSize(`Note Cliniche: ${trimmedNotesPdf}`, contentWidth - 8)
+        : [];
+      const patientBoxHeight = 24 + (splitNotesPdf.length > 0 ? splitNotesPdf.length * 4.5 + 3 : 0);
+
+      doc.setFillColor(248, 249, 250); // #F8F9FA
+      doc.setDrawColor(226, 232, 240); // #E2E8F0
+      doc.rect(margin, currentY, contentWidth, patientBoxHeight, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(29, 44, 67);
+      doc.text('DATI DEL PAZIENTE', margin + 4, currentY + 6);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(10);
+      const nomePaz = patientName || 'Non specificato';
+      const cfPaz = patientFiscalCode ? patientFiscalCode.toUpperCase() : 'Non specificato';
+      const nascitaPaz = patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non specificata';
+      const dataVis = formatItalianDate(visitDate);
+
+      doc.text(`Paziente: ${nomePaz}`, margin + 4, currentY + 12);
+      doc.text(`Cod. Fiscale: ${cfPaz}`, margin + 4, currentY + 18);
+      doc.text(`Data Nascita: ${nascitaPaz}`, margin + 95, currentY + 12);
+      doc.text(`Data Visita: ${dataVis}`, margin + 95, currentY + 18);
+
+      if (splitNotesPdf.length > 0) {
+        doc.setFontSize(9);
+        doc.setTextColor(71, 85, 105);
+        doc.text(splitNotesPdf, margin + 4, currentY + 24);
+      }
+
+      currentY += patientBoxHeight + 8;
+
+      // Titolo Referto
+      doc.setFont('times', 'bold');
+      doc.setFontSize(13);
+      doc.setTextColor(29, 44, 67);
+      doc.text('RELAZIONE CLINICA E DERMATOLOGICA', margin, currentY);
+
+      currentY += 7;
+
+      // Testo del referto
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(10);
+      doc.setTextColor(29, 44, 67);
+
+      const splitReport = doc.splitTextToSize(reportText || 'Nessun testo refertato.', contentWidth);
+      doc.text(splitReport, margin, currentY);
+
+      // Calcola l'altezza del testo per posizionare timbro e firma
+      const textHeight = splitReport.length * 5;
+      currentY = Math.max(currentY + textHeight + 15, 235);
+
+      // Box Timbro e Firma classica (richiesta dall'utente: spazio manuale a penna)
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`Roma, lì ${formatItalianDate(visitDate)}`, margin, currentY + 10);
+
+      const signatureX = pageWidth - margin - 75;
+      doc.text('Il Medico Specialista', signatureX, currentY);
+      doc.setFont('times', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(29, 44, 67);
+      doc.text('Dott. Marco Marvelli', signatureX, currentY + 5);
+
+      if (doctorSignature?.dataUrl) {
+        const maxSigW = 55;
+        const maxSigH = 18;
+        const ratio =
+          doctorSignature.width > 0 && doctorSignature.height > 0
+            ? doctorSignature.width / doctorSignature.height
+            : 3;
+        let drawW = maxSigW;
+        let drawH = drawW / ratio;
+        if (drawH > maxSigH) {
+          drawH = maxSigH;
+          drawW = drawH * ratio;
+        }
+        doc.addImage(doctorSignature.dataUrl, 'PNG', signatureX, currentY + 7, drawW, drawH);
+      } else {
+        // Linea per firma autografa manuale
+        doc.setDrawColor(148, 163, 184);
+        doc.setLineWidth(0.4);
+        doc.line(signatureX, currentY + 22, pageWidth - margin, currentY + 22);
+
+        doc.setFont('helvetica', 'italic');
+        doc.setFontSize(8);
+        doc.setTextColor(148, 163, 184);
+        doc.text('(Timbro e Firma autografa)', signatureX + 15, currentY + 26);
+      }
+
+      // Salva PDF
+      const filename = getPdfFilename();
+      doc.save(filename);
+      return filename;
+    } catch (err) {
+      console.error('Errore generazione PDF:', err);
+      showNotification('Errore durante la creazione del PDF');
+      return null;
+    }
+  };
+
+  const handleDownloadPDF = () => {
+    const filename = generateAndSavePDF();
+    if (filename) {
+      showNotification(`PDF "${filename}" generato e scaricato`);
+    }
+  };
+
+  // 3. Invia alla Segreteria (scarica il PDF e apre Gmail con bozza: solo referto e dati paziente)
+  const getSecretaryGmailDraft = () => {
+    const filename = getPdfFilename();
+    const subjectText = `Referto Visita Dermatologica - ${patientName || 'Paziente'} - ${visitDate}`;
+    const notesLine = patientClinicalNotes.trim()
+      ? `\nNote Cliniche: ${patientClinicalNotes.trim()}`
+      : '';
+    const shortBody = `Referto Visita Dermatologica in allegato (${filename}).
+
+DATI PAZIENTE:
+Paziente: ${patientName || 'Non indicato'}
+Codice Fiscale: ${patientFiscalCode || 'Non indicato'}
+Data di Nascita: ${patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non indicata'}
+Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
+
+    return `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(secretaryEmail)}&su=${encodeURIComponent(subjectText)}&body=${encodeURIComponent(shortBody)}`;
+  };
+
+  const secretaryGmailUrl = getSecretaryGmailDraft();
+
+  const handleSendToSecretary = () => {
+    const filename = generateAndSavePDF();
+    if (filename) {
+      showNotification(`PDF "${filename}" scaricato: allegalo nella bozza Gmail appena aperta`);
+    } else {
+      showNotification(`Bozza Gmail aperta per ${secretaryEmail}`);
+    }
+  };
+
+  const handleCreateManualBackup = () => {
+    if (!authUser || !isMedico) return;
+    persistLocalBackupEntry(authUser.id, patients);
+    showNotification('Backup locale CSV salvato in Impostazioni');
+  };
+
+  const handleChangeBackupFrequency = (freq: BackupFrequency) => {
+    if (!isMedico) return;
+    setBackupFrequency(freq);
+    if (authUser) {
+      try {
+        localStorage.setItem(`marvelli_backup_freq_${authUser.id}`, freq);
+      } catch {
+        // ignore
+      }
+    }
+    showNotification('Frequenza backup automatico aggiornata');
+  };
+
+  const handleDeleteLocalBackup = (backupId: string) => {
+    if (!authUser || !isMedico) return;
+    const uid = authUser.id;
+    setLocalBackups((prev) => {
+      const next = prev.filter((b) => b.id !== backupId);
+      try {
+        localStorage.setItem(`marvelli_clinical_backups_${uid}`, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    showNotification('Backup locale rimosso');
+  };
+
+  const handleDownloadBackupCsv = (entry: LocalBackupEntry) => {
+    const dateStamp = entry.createdAt.slice(0, 10);
+    downloadTextFile(
+      entry.csvContent,
+      `Backup_Studio_Marvelli_${dateStamp}.csv`,
+      'text/csv;charset=utf-8'
+    );
+    showNotification('File CSV scaricato');
+  };
+
+  // --- ACCOUNT: CAMBIO EMAIL E PASSWORD ---
+  const accountEmail = (authUser?.email || '').trim();
+
+  const mapAccountAuthError = (err: unknown): string => {
+    const msg = ((err as { message?: string })?.message || '').toLowerCase();
+    if (msg.includes('invalid login credentials') || msg.includes('invalid_credentials')) {
+      return 'La password attuale inserita non è corretta.';
+    }
+    if (msg.includes('invalid email')) {
+      return 'Inserisci un indirizzo email valido.';
+    }
+    if (msg.includes('already registered') || msg.includes('already been registered') || msg.includes('email_exists')) {
+      return 'Questa email è già utilizzata da un altro account.';
+    }
+    if (msg.includes('password') && msg.includes('6')) {
+      return 'La nuova password deve avere almeno 6 caratteri.';
+    }
+    if (msg.includes('rate limit') || msg.includes('too many')) {
+      return 'Troppi tentativi ravvicinati. Attendi qualche minuto e riprova.';
+    }
+    return 'Impossibile completare l’operazione. Controlla i dati inseriti e riprova.';
+  };
+
+  const handleChangeAccountEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailChangeStatus(null);
+    if (!authUser || !authUser.email) return;
+
+    const targetEmail = newAccountEmail.trim();
+    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      setEmailChangeStatus({ type: 'error', text: 'Inserisci un indirizzo email valido.' });
+      return;
+    }
+    if (targetEmail.toLowerCase() === authUser.email.toLowerCase()) {
+      setEmailChangeStatus({
+        type: 'error',
+        text: 'La nuova email è uguale a quella attuale.',
+      });
+      return;
+    }
+    if (!emailConfirmPassword) {
+      setEmailChangeStatus({
+        type: 'error',
+        text: 'Inserisci la password del tuo account per confermare.',
+      });
+      return;
+    }
+
+    setEmailChangeLoading(true);
+    try {
+      const { error: verifyErr } = await supabase.auth.signInWithPassword({
+        email: authUser.email,
+        password: emailConfirmPassword,
+      });
+      if (verifyErr) {
+        setEmailChangeStatus({ type: 'error', text: mapAccountAuthError(verifyErr) });
+        return;
+      }
+
+      const { error: updErr } = await supabase.auth.updateUser({ email: targetEmail });
+      if (updErr) {
+        setEmailChangeStatus({ type: 'error', text: mapAccountAuthError(updErr) });
+        return;
+      }
+
+      setNewAccountEmail('');
+      setEmailConfirmPassword('');
+      setEmailChangeStatus({
+        type: 'success',
+        text: `Abbiamo inviato un link di conferma a ${targetEmail}. Aprilo per completare il cambio email.`,
+      });
+      showNotification('Email di conferma inviata al nuovo indirizzo');
+    } catch (err) {
+      setEmailChangeStatus({ type: 'error', text: mapAccountAuthError(err) });
+    } finally {
+      setEmailChangeLoading(false);
+    }
+  };
+
+  const handleChangeAccountPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordChangeStatus(null);
+    if (!authUser || !authUser.email) return;
+
+    if (!oldAccountPassword) {
+      setPasswordChangeStatus({ type: 'error', text: 'Inserisci la vecchia password.' });
+      return;
+    }
+    if (newAccountPassword.length < 6) {
+      setPasswordChangeStatus({
+        type: 'error',
+        text: 'La nuova password deve contenere almeno 6 caratteri.',
+      });
+      return;
+    }
+    if (newAccountPassword !== confirmNewAccountPassword) {
+      setPasswordChangeStatus({
+        type: 'error',
+        text: 'La nuova password e la conferma non coincidono.',
+      });
+      return;
+    }
+    if (oldAccountPassword === newAccountPassword) {
+      setPasswordChangeStatus({
+        type: 'error',
+        text: 'La nuova password deve essere diversa da quella attuale.',
+      });
+      return;
+    }
+
+    setPasswordChangeLoading(true);
+    try {
+      const { error: verifyErr } = await supabase.auth.signInWithPassword({
+        email: authUser.email,
+        password: oldAccountPassword,
+      });
+      if (verifyErr) {
+        setPasswordChangeStatus({ type: 'error', text: mapAccountAuthError(verifyErr) });
+        return;
+      }
+
+      const { error: updErr } = await supabase.auth.updateUser({ password: newAccountPassword });
+      if (updErr) {
+        setPasswordChangeStatus({ type: 'error', text: mapAccountAuthError(updErr) });
+        return;
+      }
+
+      setOldAccountPassword('');
+      setNewAccountPassword('');
+      setConfirmNewAccountPassword('');
+      setPasswordChangeStatus({
+        type: 'success',
+        text: 'Password modificata con successo.',
+      });
+      showNotification('Password account aggiornata');
+    } catch (err) {
+      setPasswordChangeStatus({ type: 'error', text: mapAccountAuthError(err) });
+    } finally {
+      setPasswordChangeLoading(false);
+    }
+  };
+
+  // --- SICUREZZA: GESTIONE PIN (DEFAULT 1122) E BLOCCO SCHERMO ---
+  const resetPinRevealState = () => {
+    setShowRevealPinForm(false);
+    setPinRevealPassword('');
+    setPinRevealError(null);
+    setRevealedPin(null);
+  };
+
+  const resetPinChangeState = () => {
+    setIsChangingPin(false);
+    setNewPinSettingInput('');
+    setPinChangePassword('');
+    setPinChangeError(null);
+  };
+
+  const handleSavePinSetting = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinChangeError(null);
+    if (!authUser || !authUser.email) return;
+    if (!pinChangePassword) {
+      setPinChangeError('Inserisci la password del tuo account.');
+      return;
+    }
+    const cleanedPin = newPinSettingInput.replace(/\D/g, '');
+    if (cleanedPin.length < 4 || cleanedPin.length > 6) {
+      setPinChangeError('Il PIN deve contenere da 4 a 6 cifre numeriche.');
+      return;
+    }
+
+    setPinChangeLoading(true);
+    try {
+      const { error: verifyErr } = await supabase.auth.signInWithPassword({
+        email: authUser.email,
+        password: pinChangePassword,
+      });
+      if (verifyErr) {
+        setPinChangeError(mapAccountAuthError(verifyErr));
+        return;
+      }
+      const record = await createPinRecord(cleanedPin, false, authUser.id);
+      setPinRecord(record);
+      resetPinChangeState();
+      resetPinRevealState();
+      try {
+        localStorage.setItem(`marvelli_pin_record_${authUser.id}`, JSON.stringify(record));
+      } catch {
+        // ignore
+      }
+      showNotification('PIN di blocco schermo aggiornato');
+    } catch (err) {
+      setPinChangeError(mapAccountAuthError(err));
+    } finally {
+      setPinChangeLoading(false);
+    }
+  };
+
+  const handleRevealPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinRevealError(null);
+    if (!authUser || !authUser.email || !pinRecord) return;
+    if (!pinRevealPassword) {
+      setPinRevealError('Inserisci la password del tuo account.');
+      return;
+    }
+
+    setPinRevealLoading(true);
+    try {
+      const { error: verifyErr } = await supabase.auth.signInWithPassword({
+        email: authUser.email,
+        password: pinRevealPassword,
+      });
+      if (verifyErr) {
+        setPinRevealError(mapAccountAuthError(verifyErr));
+        return;
+      }
+      const plainPin = await decryptPinRecord(pinRecord, authUser.id);
+      if (!plainPin) {
+        setPinRevealError('PIN non recuperabile su questo dispositivo. Usa "Cambia PIN" per impostarne uno nuovo.');
+        return;
+      }
+      setRevealedPin(plainPin);
+      setPinRevealPassword('');
+    } catch (err) {
+      setPinRevealError(mapAccountAuthError(err));
+    } finally {
+      setPinRevealLoading(false);
+    }
+  };
+
+  const handleUnlockWithPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authUser || !pinRecord) return;
+    const cleaned = pinInput.replace(/\D/g, '');
+    if (!cleaned) {
+      setPinError('Inserisci il PIN numerico.');
+      return;
+    }
+    const ok = await verifyPinAgainstRecord(cleaned, pinRecord);
+    if (!ok) {
+      setPinError('PIN non corretto. Riprova.');
+      return;
+    }
+    lastActivityAtRef.current = Date.now();
+    setPinInput('');
+    setPinError(null);
+    setIsScreenLocked(false);
+    try {
+      localStorage.removeItem(`marvelli_screen_locked_${authUser.id}`);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (authUser) {
+      try {
+        localStorage.removeItem(`marvelli_screen_locked_${authUser.id}`);
+      } catch {
+        // ignore
+      }
+    }
+    await supabase.auth.signOut();
+  };
+
+  if (!authReady || (authUser && !roleReady)) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] text-[#1D2C43] flex flex-col items-center justify-center p-4">
+        <img
+          src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
+          alt="Logo Studio Medico Marvelli"
+          className="w-16 h-16 object-contain mb-3 animate-pulse"
+        />
+        <p className="text-sm font-semibold text-[#1D2C43]">Caricamento...</p>
+      </div>
+    );
+  }
+
+  if (authUser && roleError) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] text-[#1D2C43] flex flex-col items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-lg p-6 text-center space-y-4">
+          <img
+            src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
+            alt="Logo Studio Medico Marvelli"
+            className="w-14 h-14 object-contain mx-auto"
+          />
+          <p className="text-sm font-semibold text-[#7F1D2C]">{roleError}</p>
+          <div className="flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => setRoleRetryTick((t) => t + 1)}
+              className="px-4 py-2 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer"
+            >
+              Riprova
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-rose-50 text-[#7F1D2C] border border-[#7F1D2C] text-xs font-semibold cursor-pointer"
+            >
+              Esci
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return <AuthScreen />;
+  }
+
+  return (
+    <div className="app-shell min-h-screen bg-[#F8F9FA] text-[#1D2C43] flex flex-col">
+      {/* ============================================================== */}
+      {/* 1. INTESTAZIONE ESSENZIALE (Screen Only)                       */}
+      {/* ============================================================== */}
+      <header className="no-print bg-white border-b border-slate-200 shadow-xs sticky top-0 z-30">
+        <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3">
+          {/* Allineato al bordo sinistro del contenuto dei contenitori sottostanti */}
+          <div className="flex items-center gap-4 pl-4">
+            <img
+              src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
+              alt="Logo Studio Medico Marvelli"
+              className="w-13 h-13 object-contain shrink-0 drop-shadow-xs"
+            />
+            <span className="text-xl sm:text-2xl font-bold tracking-tight text-[#1D2C43] font-serif-clinical">
+              Studio Marvelli Suite
+            </span>
+          </div>
+
+          {/* Menu esteso in alto a destra: Pazienti, Impostazioni, Esci */}
+          <nav aria-label="Menu principale" className="flex items-center flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setDirectorySearch('');
+                setDirectoryPatientId(selectedPatientId || patients[0]?.id || '');
+                setDirectoryReportId('');
+                setIsDirectoryReportOpen(false);
+                setIsEditingDirectoryPatient(false);
+                setConfirmDirectoryDeleteId('');
+                setShowPatientsModal(true);
+              }}
+              className="flex items-center gap-2 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg transition-colors cursor-pointer"
+            >
+              <Users className="w-4 h-4 text-[#9C8050]" />
+              <span>Pazienti</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className="flex items-center gap-2 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg transition-colors cursor-pointer"
+            >
+              <Settings className="w-4 h-4 text-[#9C8050]" />
+              <span>Impostazioni</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#7F1D2C] bg-slate-100 hover:bg-rose-50 border-2 border-[#7F1D2C] rounded-lg transition-colors cursor-pointer"
+              title={`Disconnetti (${authUser.email || ''})`}
+            >
+              <LogOut className="w-4 h-4 text-[#7F1D2C]" />
+              <span>Esci</span>
+            </button>
+          </nav>
+        </div>
+      </header>
+
+      {/* ============================================================== */}
+      {/* CORPO APPLICATIVO PRINCIPALE (Schermo)                         */}
+      {/* ============================================================== */}
+      <main className="no-print max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 flex-1 flex flex-col gap-6">
+
+        {/* Notifica Operazioni (Toast) */}
+        {toastMessage && (
+          <div className="bg-[#1D2C43] text-white text-sm px-4 py-2.5 rounded-lg shadow-md flex items-center justify-between animate-fade-in border border-[#AE9260]/50">
+            <div className="flex items-center gap-2">
+              <Check className="w-4 h-4 text-[#C8AC74]" />
+              <span className="font-medium">{toastMessage}</span>
+            </div>
+            <button 
+              onClick={() => setToastMessage(null)}
+              className="text-slate-300 hover:text-white ml-4 text-xs font-semibold cursor-pointer"
+            >
+              Chiudi
+            </button>
+          </div>
+        )}
+
+        {/* ------------------------------------------------------------ */}
+        {/* SEZIONE 1: RUBRICA PAZIENTI RAPIDA (Local Storage)            */}
+        {/* ------------------------------------------------------------ */}
+        <section className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
+          <div className="pb-4 mb-4 border-b border-slate-100 flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center font-bold">
+                <Users className="w-4 h-4" />
+              </div>
+              <h2 className="text-base font-bold text-[#1D2C43] tracking-tight">
+                Crea/Seleziona Paziente
+              </h2>
+            </div>
+
+            {selectedPatientId && (
+              <button
+                type="button"
+                onClick={handleNewPatient}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#8E7346] bg-[#F6F1E7]/70 hover:bg-[#EFE6D5] border border-[#DFD0B2] rounded-lg transition-colors cursor-pointer"
+              >
+                <UserPlus className="w-3.5 h-3.5 text-[#9C8050]" />
+                <span>Nuovo Paziente</span>
+              </button>
+            )}
+          </div>
+
+          {/* Barra di Ricerca Paziente Salvato in Rubrica */}
+          <div className="mb-4 relative" ref={searchBoxRef}>
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onFocus={() => {
+                  if (searchQuery.trim().length > 0) {
+                    setIsSearchOpen(true);
+                  }
+                }}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearchQuery(val);
+                  setIsSearchOpen(val.trim().length > 0);
+                }}
+                placeholder="Cerca paziente per nome, cognome o codice fiscale..."
+                className="w-full bg-slate-50 border border-slate-300 rounded-lg pl-10 pr-10 py-2.5 text-sm font-medium text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setIsSearchOpen(false);
+                  }}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label="Cancella ricerca"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {isSearchOpen && searchQuery.trim().length > 0 && (
+              <div className="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg max-h-64 overflow-y-auto z-20 divide-y divide-slate-100">
+                {filteredPatients.length > 0 ? (
+                  filteredPatients.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleSelectPatient(p.id)}
+                      className={`w-full text-left px-4 py-2.5 text-sm flex items-center justify-between hover:bg-[#F6F1E7]/60 transition-colors cursor-pointer ${
+                        selectedPatientId === p.id ? 'bg-[#F6F1E7]/80 font-bold text-[#1D2C43]' : 'text-slate-700'
+                      }`}
+                    >
+                      <span className="font-semibold text-[#1D2C43]">{p.fullName}</span>
+                      <span className="text-xs font-mono text-slate-500 flex items-center gap-2">
+                        {isMedico && p.savedReports && p.savedReports.length > 0 && (
+                          <span className="font-sans text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                            {p.savedReports.length} {p.savedReports.length === 1 ? 'referto' : 'referti'}
+                          </span>
+                        )}
+                        <span>{p.fiscalCode || 'Nessun CF'}</span>
+                      </span>
+                    </button>
+                  ))
+                ) : (
+                  <div className="px-4 py-3 text-sm text-slate-500">
+                    Nessun paziente trovato in rubrica.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Campi Anagrafici (Grandi, nitidi, touch-friendly per utenti senior) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* Nome e Cognome */}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Nome e Cognome *
+              </label>
+              <input
+                type="text"
+                value={patientName}
+                onChange={(e) => setPatientName(e.target.value)}
+                placeholder="Es: Mario Rossi"
+                className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm text-[#1D2C43] font-semibold focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+            </div>
+
+            {/* Codice Fiscale */}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Codice Fiscale
+              </label>
+              <input
+                type="text"
+                value={patientFiscalCode}
+                onChange={(e) => setPatientFiscalCode(e.target.value.toUpperCase())}
+                placeholder="Es: RSSMRA65C15H501Z"
+                maxLength={16}
+                className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-mono text-[#1D2C43] uppercase focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+            </div>
+
+            {/* Data di Nascita (Formato Italiano GG/MM/AAAA) */}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Data di Nascita (GG/MM/AAAA)
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={patientBirthDate}
+                onChange={(e) => handleBirthDateInput(e.target.value)}
+                placeholder="GG/MM/AAAA"
+                maxLength={10}
+                className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+            </div>
+
+            {/* Data della Visita */}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
+                <Calendar className="w-3.5 h-3.5 text-[#9C8050]" />
+                <span>Data Visita *</span>
+              </label>
+              <input
+                type="date"
+                value={visitDate}
+                onChange={(e) => setVisitDate(e.target.value)}
+                className="w-full bg-[#F6F1E7]/70 border border-[#DFD0B2] rounded-lg px-3.5 py-2.5 text-sm font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+            </div>
+          </div>
+
+          {/* Note (Opzionale) */}
+          <div className="mt-4">
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              Note
+            </label>
+            <textarea
+              value={patientClinicalNotes}
+              onChange={(e) => setPatientClinicalNotes(e.target.value)}
+              rows={2}
+              className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2 text-sm text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] resize-y"
+            />
+          </div>
+
+          {/* Pulsanti Rapidi Rubrica sotto i campi anagrafici */}
+          <div className="mt-4 pt-4 border-t border-slate-100 flex items-center flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={handleSavePatientToBook}
+              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg transition-colors cursor-pointer"
+              title={selectedPatientId ? 'Salva modifiche ai dati del paziente' : 'Salva questo paziente nella rubrica'}
+            >
+              <Save className="w-3.5 h-3.5 text-[#1D2C43]" />
+              <span>{selectedPatientId ? 'Salva' : 'Salva in Rubrica'}</span>
+            </button>
+            {selectedPatientId && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleDeletePatient}
+                  className={`flex items-center gap-1 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer border-2 ${
+                    confirmAction === 'delete'
+                      ? 'bg-[#7F1D2C] hover:bg-[#641521] text-white border-[#7F1D2C]'
+                      : 'text-[#7F1D2C] bg-slate-100 hover:bg-slate-200 border-[#7F1D2C]'
+                  }`}
+                  title="Elimina paziente selezionato dalla rubrica"
+                >
+                  <Trash2 className={`w-3.5 h-3.5 ${confirmAction === 'delete' ? 'text-white' : 'text-[#7F1D2C]'}`} />
+                  <span>
+                    {confirmAction === 'delete' ? 'Conferma Elimina?' : 'Elimina'}
+                  </span>
+                </button>
+                {isMedico && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (sortedPatientVisits.length > 0 && !timelineSelectedId) {
+                        setTimelineSelectedId(sortedPatientVisits[sortedPatientVisits.length - 1].id);
+                      }
+                      setShowHistoryModal(true);
+                    }}
+                    className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#1D2C43] rounded-lg transition-colors cursor-pointer"
+                    title="Visualizza lo storico visite del paziente"
+                  >
+                    <Clock className="w-3.5 h-3.5 text-[#1D2C43]" />
+                    <span>Vedi Storico Visite</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+
+        {/* ------------------------------------------------------------ */}
+        {/* SEZIONE 2: REDAZIONE REFERTO & DETTATURA VOCALE (Solo Medico) */}
+        {/* ------------------------------------------------------------ */}
+        {isMedico && (
+          <section className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs flex flex-col gap-4">
+            <div className="pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center font-bold">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <h2 className="text-base font-bold text-[#1D2C43] tracking-tight">
+                  Crea Referto
+                </h2>
+              </div>
+            </div>
+
+            {/* Pulsante Dettatura Vocale a sinistra + Svuota accanto */}
+            <div className="flex flex-wrap items-center justify-start gap-3">
+              <button
+                type="button"
+                onClick={toggleRecording}
+                className={`w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm ${
+                  isRecording
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white ring-4 ring-rose-100'
+                    : 'bg-[#1D2C43] hover:bg-[#253A59] text-white active:scale-98'
+                }`}
+              >
+                {isRecording ? (
+                  <>
+                    <MicOff className="w-5 h-5" />
+                    <span>Interrompi Dettatura</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-5 h-5" />
+                    <span>Avvia Dettatura Vocale</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleClearReport}
+                className={`flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-xl transition-colors cursor-pointer border ${
+                  confirmAction === 'clear'
+                    ? 'bg-rose-600 text-white border-rose-700 font-bold'
+                    : 'text-slate-600 hover:text-[#1D2C43] bg-slate-50 hover:bg-slate-100 border-slate-300'
+                }`}
+                title="Cancella tutto il testo"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{confirmAction === 'clear' ? 'Conferma Svuota?' : 'Svuota'}</span>
+              </button>
+
+              {speechError && (
+                <p className="text-xs text-rose-600 font-semibold flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>{speechError}</span>
+                </p>
+              )}
+            </div>
+
+            {/* Area di Testo Ampia con Tipografia Formale */}
+            <div className="relative">
+              <textarea
+                value={reportText}
+                onChange={(e) => setReportText(e.target.value)}
+                placeholder="Inserisci o detta qui il testo della visita dermatologica..."
+                rows={14}
+                className="w-full bg-white border border-slate-300 rounded-xl p-4 text-[15px] sm:text-[16px] leading-relaxed text-[#1D2C43] font-normal focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] shadow-2xs resize-y"
+              />
+            </div>
+
+            {/* Pulsante Salva Referto sotto il riquadro testo */}
+            <div className="flex items-center flex-wrap gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleSaveReportToPatient}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg transition-colors cursor-pointer"
+                title="Salva il referto associandolo al paziente in rubrica"
+              >
+                <BookmarkCheck className="w-4 h-4 text-[#1D2C43]" />
+                <span>{activeReportId ? 'Aggiorna Referto' : 'Salva Referto'}</span>
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* ------------------------------------------------------------ */}
+        {/* SEZIONE 3: ANTEPRIMA FOGLIO E AZIONI FINALI (Solo Medico)    */}
+        {/* ------------------------------------------------------------ */}
+        {isMedico && (
+          <section className="bg-white rounded-xl border border-slate-200 p-5 sm:p-6 shadow-sm">
+            <button
+              type="button"
+              onClick={() => {
+                setPrintBlockedHint(false);
+                setShowPreviewModal(true);
+              }}
+              className="w-full flex flex-col items-center justify-center gap-2.5 p-5 rounded-xl bg-[#1D2C43] hover:bg-[#253A59] text-white font-bold transition-all shadow-md active:scale-98 cursor-pointer group"
+              title="Mostra come apparirà il foglio stampato"
+            >
+              <div className="w-12 h-12 rounded-full bg-white/10 flex items-center justify-center group-hover:scale-105 transition-transform">
+                <Eye className="w-6 h-6 text-[#C8AC74]" />
+              </div>
+              <span className="text-base">Anteprima Foglio</span>
+            </button>
+          </section>
+        )}
+
+      </main>
+
+      {/* ============================================================== */}
+      {/* 4. ANTEPRIMA MODALE DEL FOGLIO A4 (Screen Only Modal)          */}
+      {/* ============================================================== */}
+      {isMedico && showPreviewModal && (
+        <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            {/* Header Modale */}
+            <div className="px-6 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3 flex-wrap shrink-0">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-[#C8AC74]" />
+                <h3 className="text-base font-bold font-serif-clinical">
+                  Anteprima
+                </h3>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleDownloadPDF}
+                  className="px-3 py-1.5 rounded-lg bg-[#7F1D2C] hover:bg-[#641521] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>Scarica PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrint}
+                  className="px-3 py-1.5 rounded-lg bg-[#A48858] hover:bg-[#8E7346] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Stampa Ora</span>
+                </button>
+                <a
+                  href={secretaryGmailUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={handleSendToSecretary}
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[#1D2C43] text-xs font-bold flex items-center gap-1.5 cursor-pointer no-underline"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Invia alla Segreteria</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPreviewModal(false);
+                    setPrintBlockedHint(false);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  Chiudi
+                </button>
+              </div>
+            </div>
+
+            {printBlockedHint && (
+              <div className="px-6 py-3 bg-[#F6F1E7] border-b border-[#DFD0B2] text-xs text-[#1D2C43] flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-[#9C8050] shrink-0 mt-0.5" />
+                <div>
+                  <strong>Nota per l&apos;anteprima integrata:</strong> il riquadro corrente potrebbe limitare la finestra automatica di stampa del browser. Per aprire subito la scheda desktop di anteprima stampa premi <strong>Ctrl + P</strong> (su Mac <strong>Cmd + P</strong>) oppure usa <strong>Scarica PDF</strong>.
+                </div>
+              </div>
+            )}
+
+            {/* Foglio A4 Renderizzato su pagina bianca continua fino alla firma */}
+            <div className="flex-1 min-h-0 overflow-y-auto bg-slate-200/80 p-4 sm:p-8">
+              <div className="mx-auto bg-white w-full max-w-2xl min-h-[250mm] p-8 sm:p-12 shadow-lg rounded-sm border border-slate-300 text-[#1D2C43] flex flex-col justify-between">
+                <div>
+                  {/* Intestazione */}
+                  <div className="flex items-start justify-between border-b-2 border-[#AE9260] pb-4 mb-6">
+                    <div>
+                      <h1 className="text-2xl font-bold font-serif-clinical text-[#1D2C43] tracking-tight">
+                        STUDIO MEDICO MARVELLI
+                      </h1>
+                      <p className="text-sm font-semibold text-[#9C8050]">
+                        Dott. Marco Marvelli
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Specialista in Dermatologia e Venereologia
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Viale Ionio 311, Roma · Tel: 06.87182233
+                      </p>
+                    </div>
+                    <img
+                      src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
+                      alt="Logo Studio Medico Marvelli"
+                      className="w-14 h-14 object-contain shrink-0"
+                    />
+                  </div>
+
+                  {/* Box Paziente */}
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs mb-6 grid grid-cols-2 gap-2">
+                    <div><strong className="text-slate-700">Paziente:</strong> {patientName || 'Non indicato'}</div>
+                    <div><strong className="text-slate-700">Data Visita:</strong> {formatItalianDate(visitDate)}</div>
+                    <div><strong className="text-slate-700">Codice Fiscale:</strong> {patientFiscalCode || 'Non indicato'}</div>
+                    <div><strong className="text-slate-700">Data Nascita:</strong> {patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non indicata'}</div>
+                    {patientClinicalNotes.trim() && (
+                      <div className="col-span-2 pt-1.5 mt-1 border-t border-slate-200">
+                        <strong className="text-slate-700">Note Cliniche:</strong> {patientClinicalNotes.trim()}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Titolo Referto */}
+                  <h4 className="text-sm font-bold uppercase tracking-wide text-center text-[#1D2C43] border-b border-slate-200 pb-2 mb-4">
+                    Relazione Clinica Dermatologica
+                  </h4>
+
+                  {/* Testo Referto */}
+                  <div className="text-xs sm:text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap mb-10">
+                    {reportText}
+                  </div>
+                </div>
+
+                {/* Data e Firma */}
+                <div className="flex justify-between items-end pt-6 border-t border-slate-200 text-xs mt-auto bg-white">
+                  <div>
+                    <p className="text-slate-500">Roma, lì {formatItalianDate(visitDate)}</p>
+                  </div>
+                  <div className="text-right flex flex-col items-end">
+                    <p className="font-semibold text-[#1D2C43]">Dott. Marco Marvelli</p>
+                    {doctorSignature ? (
+                      <img
+                        src={doctorSignature.dataUrl}
+                        alt="Firma autografa Dott. Marco Marvelli"
+                        className="mt-2 max-h-14 max-w-[190px] object-contain mix-blend-multiply"
+                      />
+                    ) : (
+                      <div className="w-48 border-b border-slate-400 mt-10 mb-1"></div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 4B. MODALE IMPOSTAZIONI (Firma Autografa & Backup Locale)      */}
+      {/* ============================================================== */}
+      {showSettingsModal && (
+        <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            {/* Header Modale Impostazioni */}
+            <div className="px-6 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <Settings className="w-5 h-5 text-[#C8AC74]" />
+                <h3 className="text-base font-bold font-serif-clinical">
+                  Impostazioni
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  resetPinRevealState();
+                  resetPinChangeState();
+                  setShowSettingsModal(false);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Chiudi
+              </button>
+            </div>
+
+            {/* Corpo Modale Impostazioni */}
+            <div className="p-6 space-y-5 overflow-y-auto flex-1">
+              {/* Prima Sezione: Account (Cambio Email & Password) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
+                      <ShieldCheck className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-bold text-[#1D2C43]">
+                        Account
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        Email attuale: <strong className="text-[#1D2C43]">{accountEmail || 'Non disponibile'}</strong>
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {/* Cambia Email */}
+                    <form
+                      onSubmit={handleChangeAccountEmail}
+                      className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-col gap-2.5"
+                    >
+                      <h5 className="text-xs font-bold text-[#1D2C43]">Cambia Email</h5>
+                      <div>
+                        <label htmlFor="settings-new-email" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Nuova email
+                        </label>
+                        <input
+                          id="settings-new-email"
+                          type="email"
+                          required
+                          value={newAccountEmail}
+                          onChange={(e) => {
+                            setNewAccountEmail(e.target.value);
+                            if (emailChangeStatus) setEmailChangeStatus(null);
+                          }}
+                          placeholder="nuova@email.it"
+                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="settings-email-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Password account *
+                        </label>
+                        <input
+                          id="settings-email-password"
+                          type="password"
+                          required
+                          value={emailConfirmPassword}
+                          onChange={(e) => {
+                            setEmailConfirmPassword(e.target.value);
+                            if (emailChangeStatus) setEmailChangeStatus(null);
+                          }}
+                          placeholder="Inserisci la tua password"
+                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                        />
+                      </div>
+
+                      {emailChangeStatus && (
+                        <p
+                          className={`text-[11px] rounded-lg px-2.5 py-2 border ${
+                            emailChangeStatus.type === 'success'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : 'bg-rose-50 border-rose-200 text-[#7F1D2C]'
+                          }`}
+                        >
+                          {emailChangeStatus.text}
+                        </p>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={emailChangeLoading}
+                        className="mt-auto w-full py-2 px-3 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {emailChangeLoading ? 'Invio in corso...' : 'Aggiorna Email'}
+                      </button>
+                    </form>
+
+                    {/* Cambia Password */}
+                    <form
+                      onSubmit={handleChangeAccountPassword}
+                      className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-col gap-2.5"
+                    >
+                      <h5 className="text-xs font-bold text-[#1D2C43]">Cambia Password</h5>
+                      <div>
+                        <label htmlFor="settings-old-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Vecchia password *
+                        </label>
+                        <input
+                          id="settings-old-password"
+                          type="password"
+                          required
+                          value={oldAccountPassword}
+                          onChange={(e) => {
+                            setOldAccountPassword(e.target.value);
+                            if (passwordChangeStatus) setPasswordChangeStatus(null);
+                          }}
+                          placeholder="Password attuale"
+                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="settings-new-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Nuova password *
+                        </label>
+                        <input
+                          id="settings-new-password"
+                          type="password"
+                          required
+                          minLength={6}
+                          value={newAccountPassword}
+                          onChange={(e) => {
+                            setNewAccountPassword(e.target.value);
+                            if (passwordChangeStatus) setPasswordChangeStatus(null);
+                          }}
+                          placeholder="Almeno 6 caratteri"
+                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="settings-confirm-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          Conferma nuova password *
+                        </label>
+                        <input
+                          id="settings-confirm-password"
+                          type="password"
+                          required
+                          minLength={6}
+                          value={confirmNewAccountPassword}
+                          onChange={(e) => {
+                            setConfirmNewAccountPassword(e.target.value);
+                            if (passwordChangeStatus) setPasswordChangeStatus(null);
+                          }}
+                          placeholder="Ripeti nuova password"
+                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                        />
+                      </div>
+
+                      {passwordChangeStatus && (
+                        <p
+                          className={`text-[11px] rounded-lg px-2.5 py-2 border ${
+                            passwordChangeStatus.type === 'success'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : 'bg-rose-50 border-rose-200 text-[#7F1D2C]'
+                          }`}
+                        >
+                          {passwordChangeStatus.text}
+                        </p>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={passwordChangeLoading}
+                        className="mt-auto w-full py-2 px-3 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {passwordChangeLoading ? 'Salvataggio...' : 'Aggiorna Password'}
+                      </button>
+                    </form>
+                  </div>
+              </div>
+
+              {isMedico && (
+                <>
+                  {/* Seconda Sezione: Firma Autografa */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5">
+                    <div className="flex items-center gap-2.5 mb-4">
+                      <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
+                        <PenTool className="w-4 h-4" />
+                      </div>
+                      <h4 className="text-sm font-bold text-[#1D2C43]">
+                        Firma Autografa
+                      </h4>
+                    </div>
+
+                    {/* Riquadro Anteprima Firma Salvata */}
+                    <div className="bg-white border border-slate-300 rounded-lg p-4 min-h-28 flex flex-col items-center justify-center text-center">
+                      {doctorSignature ? (
+                        <>
+                          <img
+                            src={doctorSignature.dataUrl}
+                            alt="Anteprima firma autografa"
+                            className="max-h-20 max-w-full object-contain mix-blend-multiply"
+                          />
+                          <span className="text-[11px] text-slate-500 mt-2 truncate max-w-full">
+                            {doctorSignature.fileName}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-xs text-slate-400 italic">
+                          Nessuna firma caricata (nei referti apparirà lo spazio per la firma a mano)
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Controlli Caricamento / Rimozione */}
+                    <input
+                      ref={signatureInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/*"
+                      onChange={handleSignatureFileChange}
+                      className="hidden"
+                    />
+                    <div className="flex items-center flex-wrap gap-2.5 mt-4">
+                      <button
+                        type="button"
+                        onClick={() => signatureInputRef.current?.click()}
+                        className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer shadow-2xs"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-[#C8AC74]" />
+                        <span>
+                          {doctorSignature ? 'Cambia Immagine Firma' : 'Carica Firma Autografa'}
+                        </span>
+                      </button>
+
+                      {doctorSignature && (
+                        <button
+                          type="button"
+                          onClick={handleRemoveSignature}
+                          className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#7F1D2C] bg-slate-100 hover:bg-slate-200 border-2 border-[#7F1D2C] rounded-lg transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 text-[#7F1D2C]" />
+                          <span>Rimuovi Firma</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Terza Sezione: Backup Locale (CSV) */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5">
+                    <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
+                          <Database className="w-4 h-4" />
+                        </div>
+                        <h4 className="text-sm font-bold text-[#1D2C43]">
+                          Backup Locale
+                        </h4>
+                      </div>
+                    </div>
+
+                    {/* Controlli Frequenza e Backup Immediato */}
+                    <div className="flex items-center justify-between flex-wrap gap-3 bg-white border border-slate-200 rounded-lg p-3 mb-4">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="backup-freq" className="text-xs font-bold text-slate-700">
+                          Frequenza automatica:
+                        </label>
+                        <select
+                          id="backup-freq"
+                          value={backupFrequency}
+                          onChange={(e) => handleChangeBackupFrequency(e.target.value as BackupFrequency)}
+                          className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] cursor-pointer"
+                        >
+                          <option value="7d">Ogni 7 giorni</option>
+                          <option value="30d">Ogni 30 giorni</option>
+                        </select>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleCreateManualBackup}
+                        className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5 text-[#C8AC74]" />
+                        <span>Esegui Backup Ora</span>
+                      </button>
+                    </div>
+
+                    {/* Lista dei Backup Salvati in Impostazioni */}
+                    {localBackups.length === 0 ? (
+                      <div className="bg-white border border-dashed border-slate-300 rounded-lg p-4 text-xs text-slate-500 text-center">
+                        Nessun backup locale ancora salvato. Clicca &quot;Esegui Backup Ora&quot; o attendi il salvataggio automatico.
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                        {localBackups.map((bkp) => {
+                          const dt = new Date(bkp.createdAt);
+                          const formattedDt = isNaN(dt.getTime())
+                            ? bkp.createdAt
+                            : dt.toLocaleString('it-IT', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                year: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              });
+                          return (
+                            <div
+                              key={bkp.id}
+                              className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2"
+                            >
+                              <span className="text-xs font-bold font-mono text-[#1D2C43]">
+                                {formattedDt}
+                              </span>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDownloadBackupCsv(bkp)}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-[#1D2C43] text-[#1D2C43] text-[11px] font-bold cursor-pointer"
+                                  title="Scarica backup in formato CSV (Excel)"
+                                >
+                                  <Download className="w-3 h-3 text-[#1D2C43]" />
+                                  <span>CSV</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteLocalBackup(bkp.id)}
+                                  className="p-1.5 rounded-lg bg-white hover:bg-rose-50 text-[#7F1D2C] border border-[#7F1D2C]/50 cursor-pointer"
+                                  title="Elimina questo backup locale"
+                                  aria-label="Elimina backup locale"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* Quarta Sezione: Blocco Schermo (30 min inattività) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5 space-y-3.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
+                      <Lock className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-bold text-[#1D2C43]">
+                        Blocco Schermo con PIN
+                      </h4>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                    Attivo (30 min)
+                  </span>
+                </div>
+
+                {isChangingPin ? (
+                  <form
+                    onSubmit={handleSavePinSetting}
+                    className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={pinChangePassword}
+                        onChange={(e) => {
+                          setPinChangePassword(e.target.value);
+                          if (pinChangeError) setPinChangeError(null);
+                        }}
+                        placeholder="Inserisci psw"
+                        className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                      />
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={newPinSettingInput}
+                        onChange={(e) => {
+                          setNewPinSettingInput(e.target.value.replace(/\D/g, ''));
+                          if (pinChangeError) setPinChangeError(null);
+                        }}
+                        placeholder="Nuovo PIN (4–6 cifre)"
+                        className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={pinChangeLoading}
+                        className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] disabled:opacity-60 rounded-lg cursor-pointer shrink-0"
+                      >
+                        {pinChangeLoading ? 'Verifica...' : 'Salva PIN'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={resetPinChangeState}
+                        className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
+                      >
+                        Annulla
+                      </button>
+                    </div>
+                    {pinChangeError && (
+                      <p className="text-xs text-[#7F1D2C] font-medium">{pinChangeError}</p>
+                    )}
+                  </form>
+                ) : (
+                  <div className="flex items-center flex-wrap gap-2 bg-white border border-slate-200 rounded-lg p-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (showRevealPinForm || revealedPin) {
+                          resetPinRevealState();
+                        } else {
+                          resetPinChangeState();
+                          setPinRevealError(null);
+                          setShowRevealPinForm(true);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-white hover:bg-slate-50 border border-slate-300 rounded-lg cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-[#9C8050]" />
+                      <span>{revealedPin ? 'Nascondi PIN' : 'Mostra PIN'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetPinRevealState();
+                        setPinChangeError(null);
+                        setIsChangingPin(true);
+                      }}
+                      className="px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border border-[#AE9260] rounded-lg cursor-pointer"
+                    >
+                      Cambia PIN
+                    </button>
+                  </div>
+                )}
+
+                {showRevealPinForm && !isChangingPin && (
+                  <div className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+                    {revealedPin ? (
+                      <div className="flex items-center justify-between flex-wrap gap-2 bg-[#F6F1E7] border border-[#DFD0B2] rounded-lg px-3 py-2 text-xs">
+                        <span className="text-[#1D2C43]">
+                          PIN attuale:{' '}
+                          <strong className="font-mono text-sm tracking-widest text-[#1D2C43]">
+                            {revealedPin}
+                          </strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={resetPinRevealState}
+                          className="text-xs font-semibold text-[#1D2C43] underline cursor-pointer"
+                        >
+                          Nascondi
+                        </button>
+                      </div>
+                    ) : (
+                      <form onSubmit={handleRevealPin} className="flex flex-col sm:flex-row sm:items-center gap-2">
+                        <input
+                          type="password"
+                          autoComplete="current-password"
+                          value={pinRevealPassword}
+                          onChange={(e) => {
+                            setPinRevealPassword(e.target.value);
+                            if (pinRevealError) setPinRevealError(null);
+                          }}
+                          placeholder="Inserisci psw"
+                          className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={pinRevealLoading}
+                          className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] disabled:opacity-60 rounded-lg cursor-pointer shrink-0"
+                        >
+                          {pinRevealLoading ? 'Verifica...' : 'Conferma'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={resetPinRevealState}
+                          className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
+                        >
+                          Annulla
+                        </button>
+                      </form>
+                    )}
+                    {pinRevealError && (
+                      <p className="text-xs text-[#7F1D2C] font-medium">{pinRevealError}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 4C. MODALE STORICO VISITE PAZIENTE (Solo Medico)               */}
+      {/* ============================================================== */}
+      {isMedico && showHistoryModal && currentPatient && (
+        <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            {/* Header Modale Storico */}
+            <div className="px-6 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <Clock className="w-5 h-5 text-[#C8AC74]" />
+                <div>
+                  <h3 className="text-base font-bold font-serif-clinical">
+                    Storico Visite — {currentPatient.fullName}
+                  </h3>
+                  <p className="text-[11px] text-slate-300">
+                    {sortedPatientVisits.length} {sortedPatientVisits.length === 1 ? 'visita registrata' : 'visite registrate'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowHistoryModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Chiudi
+              </button>
+            </div>
+
+            {/* Corpo Modale Storico */}
+            <div className="p-6 overflow-y-auto flex-1">
+              {sortedPatientVisits.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-4 py-8 text-xs text-slate-500 text-center">
+                  Nessuna visita precedente registrata per questo paziente.
+                </div>
+              ) : (
+                <>
+                  {/* Tracciato orizzontale della timeline */}
+                  <div className="overflow-x-auto pb-2">
+                    <div className="relative inline-flex items-start gap-4 min-w-full pt-2 px-1">
+                      <div
+                        aria-hidden="true"
+                        className="absolute left-6 right-6 top-[22px] h-0.5 bg-[#DFD0B2]"
+                      />
+
+                      {sortedPatientVisits.map((rep, idx) => {
+                        const parts = formatTimelineDateParts(rep.visitDate);
+                        const isInspected = inspectedTimelineReport?.id === rep.id;
+                        const isLatest = idx === sortedPatientVisits.length - 1;
+                        const isLoadedInEditor = activeReportId === rep.id;
+
+                        return (
+                          <div
+                            key={rep.id}
+                            className="relative z-10 flex flex-col items-center shrink-0 min-w-[144px]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTimelineSelectedId((prev) => (prev === rep.id ? '' : rep.id))
+                              }
+                              aria-label={`Consulta visita del ${parts.slash}`}
+                              className={`w-7 h-7 rounded-full flex items-center justify-center transition-all cursor-pointer border-2 ${
+                                isInspected
+                                  ? 'bg-[#1D2C43] border-[#AE9260] ring-4 ring-[#F6F1E7] scale-110'
+                                  : isLoadedInEditor
+                                    ? 'bg-[#A48858] border-[#1D2C43]'
+                                    : 'bg-white border-[#1D2C43] hover:bg-[#F6F1E7]'
+                              }`}
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  isInspected || isLoadedInEditor ? 'bg-white' : 'bg-[#AE9260]'
+                                }`}
+                              />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTimelineSelectedId((prev) => (prev === rep.id ? '' : rep.id))
+                              }
+                              className={`mt-2.5 w-full rounded-xl p-2.5 border-2 text-left transition-all cursor-pointer ${
+                                isInspected
+                                  ? 'bg-[#F6F1E7] border-[#AE9260] shadow-xs'
+                                  : 'bg-slate-50 hover:bg-slate-100 border-slate-200 hover:border-[#DFD0B2]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1 mb-0.5">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-[#9C8050]">
+                                  {isLatest ? 'Più recente' : `Visita ${idx + 1}`}
+                                </span>
+                                {rep.clinicalNotes && (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full bg-[#1D2C43]"
+                                    title="Contiene note cliniche"
+                                  />
+                                )}
+                              </div>
+                              <div className="text-sm font-bold font-mono text-[#1D2C43] leading-tight">
+                                {parts.slash}
+                              </div>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Pannello Consultazione della Visita Selezionata */}
+                  {inspectedTimelineReport && (
+                    <div className="mt-4 rounded-xl border-2 border-[#DFD0B2] bg-[#F6F1E7]/35 p-4 animate-fade-in">
+                      <div className="flex items-center justify-between flex-wrap gap-2 pb-3 mb-3 border-b border-[#DFD0B2]/70">
+                        <div>
+                          <div className="text-xs font-bold uppercase tracking-wider text-[#9C8050]">
+                            Visita {inspectedTimelineIndex + 1} di {sortedPatientVisits.length}
+                          </div>
+                          <h4 className="text-sm sm:text-base font-bold text-[#1D2C43]">
+                            Visita del {formatItalianDate(inspectedTimelineReport.visitDate)}
+                          </h4>
+                        </div>
+
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            disabled={inspectedTimelineIndex <= 0}
+                            onClick={() => {
+                              if (inspectedTimelineIndex > 0) {
+                                setTimelineSelectedId(sortedPatientVisits[inspectedTimelineIndex - 1].id);
+                              }
+                            }}
+                            className="p-1.5 rounded-lg bg-white border border-slate-300 text-[#1D2C43] hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            title="Visita precedente"
+                            aria-label="Visita precedente"
+                          >
+                            <ChevronLeft className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={inspectedTimelineIndex >= sortedPatientVisits.length - 1}
+                            onClick={() => {
+                              if (inspectedTimelineIndex < sortedPatientVisits.length - 1) {
+                                setTimelineSelectedId(sortedPatientVisits[inspectedTimelineIndex + 1].id);
+                              }
+                            }}
+                            className="p-1.5 rounded-lg bg-white border border-slate-300 text-[#1D2C43] hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            title="Visita successiva"
+                            aria-label="Visita successiva"
+                          >
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleLoadSavedReport(inspectedTimelineReport)}
+                            className="px-3 py-1.5 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer"
+                          >
+                            Carica nel Referto
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSavedReport(inspectedTimelineReport.id)}
+                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[#7F1D2C] border border-[#7F1D2C] cursor-pointer"
+                            title="Elimina questo referto salvato"
+                            aria-label="Elimina referto salvato"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {inspectedTimelineReport.clinicalNotes && (
+                        <div className="mb-3 rounded-lg bg-white border border-[#DFD0B2] px-3 py-2 text-xs text-[#1D2C43]">
+                          <strong className="text-[#9C8050]">Note Cliniche:</strong>{' '}
+                          {inspectedTimelineReport.clinicalNotes}
+                        </div>
+                      )}
+
+                      <div className="bg-white border border-slate-200 rounded-lg p-3.5 text-xs sm:text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap max-h-64 overflow-y-auto">
+                        {inspectedTimelineReport.text}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 4D. MODALE ELENCO PAZIENTI (Scheda e Storico)                  */}
+      {/* ============================================================== */}
+      {showPatientsModal && (() => {
+        const dq = directorySearch.trim().toLowerCase();
+        const directoryList = patients.filter((p) => {
+          if (!dq) return true;
+          return (
+            p.fullName.toLowerCase().includes(dq) ||
+            p.fiscalCode.toLowerCase().includes(dq)
+          );
+        });
+        const activeDirPatient =
+          patients.find((p) => p.id === directoryPatientId) || directoryList[0] || null;
+        const activeDirVisits: SavedReport[] = activeDirPatient?.savedReports
+          ? [...activeDirPatient.savedReports].sort((a, b) => {
+              const byDate = (a.visitDate || '').localeCompare(b.visitDate || '');
+              if (byDate !== 0) return byDate;
+              return (a.savedAt || '').localeCompare(b.savedAt || '');
+            })
+          : [];
+        const activeDirReport =
+          (directoryReportId && activeDirVisits.find((r) => r.id === directoryReportId)) ||
+          activeDirVisits[activeDirVisits.length - 1] ||
+          null;
+
+        return (
+          <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-white rounded-2xl max-w-5xl w-full h-[85vh] flex flex-col shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+              {/* Header Modale Pazienti */}
+              <div className="px-6 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <Users className="w-5 h-5 text-[#C8AC74]" />
+                  <div>
+                    <h3 className="text-base font-bold font-serif-clinical">
+                      Pazienti
+                    </h3>
+                    <p className="text-[11px] text-slate-300">
+                      {patients.length} {patients.length === 1 ? 'paziente registrato' : 'pazienti registrati'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPatientsModal(false)}
+                  className="px-3 py-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  Chiudi
+                </button>
+              </div>
+
+              {/* Corpo Split: Elenco a sinistra + Scheda e Storico a destra */}
+              <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12">
+                {/* Colonna Sinistra: Elenco Pazienti */}
+                <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-slate-200 bg-slate-50/70 flex flex-col min-h-0 max-h-60 md:max-h-none">
+                  <div className="p-3 border-b border-slate-200 bg-white">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={directorySearch}
+                        onChange={(e) => setDirectorySearch(e.target.value)}
+                        placeholder="Filtra per nome o CF..."
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg pl-9 pr-8 py-2 text-xs font-medium text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                      />
+                      {directorySearch && (
+                        <button
+                          type="button"
+                          onClick={() => setDirectorySearch('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                          aria-label="Cancella filtro"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto divide-y divide-slate-200/70">
+                    {directoryList.length === 0 ? (
+                      <div className="p-5 text-xs text-slate-500 text-center">
+                        Nessun paziente trovato.
+                      </div>
+                    ) : (
+                      directoryList.map((p) => {
+                        const isSelected = activeDirPatient?.id === p.id;
+                        const visitCount = p.savedReports?.length || 0;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              setDirectoryPatientId(p.id);
+                              setDirectoryReportId('');
+                              setIsDirectoryReportOpen(false);
+                              setIsEditingDirectoryPatient(false);
+                              setConfirmDirectoryDeleteId('');
+                            }}
+                            className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#F6F1E7] border-l-4 border-[#1D2C43]'
+                                : 'hover:bg-white'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-bold text-[#1D2C43] truncate">
+                                {p.fullName}
+                              </span>
+                              {isMedico && (
+                                <span className="text-[11px] font-semibold text-[#9C8050] shrink-0">
+                                  {visitCount} {visitCount === 1 ? 'visita' : 'visite'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5 truncate">
+                              {p.fiscalCode || 'Nessun Codice Fiscale'}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Colonna Destra: Scheda Paziente e Storico Visite */}
+                <div className="md:col-span-8 flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-white space-y-5">
+                  {!activeDirPatient ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center text-xs text-slate-500 py-12">
+                      <Users className="w-8 h-8 text-slate-300 mb-2" />
+                      <p>Seleziona un paziente dall&apos;elenco per visualizzare scheda e storico.</p>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Scheda Anagrafica Paziente */}
+                      <div className="rounded-xl border border-slate-200 bg-[#F8F9FA] p-4 sm:p-5">
+                        <div className="flex items-start justify-between flex-wrap gap-3 pb-3 mb-3 border-b border-slate-200">
+                          <div>
+                            <h4 className="text-lg font-bold text-[#1D2C43] font-serif-clinical">
+                              {activeDirPatient.fullName}
+                            </h4>
+                            <p className="text-xs font-mono text-slate-600 mt-0.5">
+                              CF: {activeDirPatient.fiscalCode || 'Non indicato'}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center flex-wrap gap-2">
+                            {isEditingDirectoryPatient ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveDirectoryPatient(activeDirPatient.id)}
+                                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer"
+                                >
+                                  <Save className="w-3.5 h-3.5 text-[#C8AC74]" />
+                                  <span>Salva</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setIsEditingDirectoryPatient(false)}
+                                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold cursor-pointer"
+                                >
+                                  Annulla
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditDirectoryPatient(activeDirPatient)}
+                                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5 text-[#C8AC74]" />
+                                  <span>Modifica</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteDirectoryPatient(activeDirPatient.id)}
+                                  className={`flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer border-2 ${
+                                    confirmDirectoryDeleteId === activeDirPatient.id
+                                      ? 'bg-[#7F1D2C] hover:bg-[#641521] text-white border-[#7F1D2C]'
+                                      : 'text-[#7F1D2C] bg-white hover:bg-slate-100 border-[#7F1D2C]'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>
+                                    {confirmDirectoryDeleteId === activeDirPatient.id
+                                      ? 'Conferma Elimina?'
+                                      : 'Elimina'}
+                                  </span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {isEditingDirectoryPatient ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                            <div>
+                              <label className="block font-bold text-slate-600 mb-1">
+                                Nome e Cognome *
+                              </label>
+                              <input
+                                type="text"
+                                value={dirEditName}
+                                onChange={(e) => setDirEditName(e.target.value)}
+                                maxLength={120}
+                                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] font-semibold focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-bold text-slate-600 mb-1">
+                                Codice Fiscale
+                              </label>
+                              <input
+                                type="text"
+                                value={dirEditFiscalCode}
+                                onChange={(e) => setDirEditFiscalCode(e.target.value.toUpperCase())}
+                                maxLength={16}
+                                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono text-[#1D2C43] uppercase focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-bold text-slate-600 mb-1">
+                                Data di Nascita (GG/MM/AAAA)
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                value={dirEditBirthDate}
+                                onChange={(e) => handleDirBirthDateInput(e.target.value)}
+                                placeholder="GG/MM/AAAA"
+                                maxLength={10}
+                                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-bold text-slate-600 mb-1">
+                                Telefono
+                              </label>
+                              <input
+                                type="text"
+                                value={dirEditPhone}
+                                onChange={(e) => setDirEditPhone(e.target.value)}
+                                maxLength={30}
+                                placeholder="Es: 338 1234567"
+                                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="block font-bold text-slate-600 mb-1">
+                                Note Cliniche
+                              </label>
+                              <textarea
+                                value={dirEditNotes}
+                                onChange={(e) => setDirEditNotes(e.target.value)}
+                                rows={2}
+                                maxLength={2000}
+                                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] resize-y"
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                            <div>
+                              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px] block">
+                                Data di Nascita
+                              </span>
+                              <span className="font-semibold text-[#1D2C43]">
+                                {activeDirPatient.birthDate
+                                  ? toItalianSlashDate(activeDirPatient.birthDate)
+                                  : 'Non indicata'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px] block">
+                                Telefono
+                              </span>
+                              <span className="font-semibold text-[#1D2C43]">
+                                {activeDirPatient.phone || 'Non indicato'}
+                              </span>
+                            </div>
+                            {activeDirPatient.notes && (
+                              <div className="sm:col-span-2 pt-2 border-t border-slate-200">
+                                <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px] block mb-0.5">
+                                  Note Cliniche
+                                </span>
+                                <p className="text-xs text-[#1D2C43] whitespace-pre-wrap">
+                                  {activeDirPatient.notes}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Storico Visite del Paziente (Solo Medico) */}
+                      {isMedico && (
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-3">
+                            <div className="flex items-center gap-2">
+                              <Clock className="w-4 h-4 text-[#9C8050]" />
+                              <h5 className="text-sm font-bold text-[#1D2C43]">
+                                Storico Visite
+                              </h5>
+                            </div>
+                            <span className="text-xs font-bold px-2.5 py-0.5 rounded-md bg-[#F6F1E7] border border-[#DFD0B2] text-[#1D2C43]">
+                              {activeDirVisits.length} {activeDirVisits.length === 1 ? 'visita' : 'visite'}
+                            </span>
+                          </div>
+
+                          {activeDirVisits.length === 0 ? (
+                            <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-4 py-6 text-xs text-slate-500 text-center">
+                              Nessuna visita precedente registrata per questo paziente.
+                            </div>
+                          ) : (
+                            <>
+                              <div className="flex items-center gap-2 overflow-x-auto pb-2">
+                                {activeDirVisits.map((rep, idx) => {
+                                  const parts = formatTimelineDateParts(rep.visitDate);
+                                  const isActive = activeDirReport?.id === rep.id;
+                                  const isLatest = idx === activeDirVisits.length - 1;
+                                  return (
+                                    <button
+                                      key={rep.id}
+                                      type="button"
+                                      onClick={() => {
+                                        setDirectoryReportId(rep.id);
+                                        setIsDirectoryReportOpen(false);
+                                      }}
+                                      className={`shrink-0 rounded-xl px-3.5 py-2 border-2 text-left transition-all cursor-pointer ${
+                                        isActive
+                                          ? 'bg-[#F6F1E7] border-[#AE9260] shadow-xs'
+                                          : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
+                                      }`}
+                                    >
+                                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#9C8050]">
+                                        {isLatest ? 'Più recente' : `Visita ${idx + 1}`}
+                                      </div>
+                                      <div className="text-xs font-bold font-mono text-[#1D2C43]">
+                                        {parts.slash}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+
+                              {activeDirReport && (
+                                <div className="mt-3 rounded-xl border-2 border-[#DFD0B2] bg-[#F6F1E7]/35 p-4">
+                                  <div
+                                    className={`flex items-center justify-between flex-wrap gap-2 ${
+                                      isDirectoryReportOpen ? 'pb-3 mb-3 border-b border-[#DFD0B2]/70' : ''
+                                    }`}
+                                  >
+                                    <div>
+                                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#9C8050]">
+                                        Visita selezionata
+                                      </div>
+                                      <div className="text-sm font-bold text-[#1D2C43]">
+                                        {formatItalianDate(activeDirReport.visitDate)}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => setIsDirectoryReportOpen((prev) => !prev)}
+                                        className="px-3 py-1.5 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer"
+                                      >
+                                        Apri referto
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeleteSavedReport(activeDirReport.id, activeDirPatient.id)
+                                        }
+                                        className="p-1.5 rounded-lg bg-white hover:bg-slate-100 text-[#7F1D2C] border border-[#7F1D2C] cursor-pointer"
+                                        title="Elimina questo referto salvato"
+                                        aria-label="Elimina referto salvato"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {isDirectoryReportOpen && (
+                                    <>
+                                      {activeDirReport.clinicalNotes && (
+                                        <div className="mb-3 rounded-lg bg-white border border-[#DFD0B2] px-3 py-2 text-xs text-[#1D2C43]">
+                                          <strong className="text-[#9C8050]">Note Cliniche:</strong>{' '}
+                                          {activeDirReport.clinicalNotes}
+                                        </div>
+                                      )}
+
+                                      <div className="bg-white border border-slate-200 rounded-lg p-3.5 text-xs sm:text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap max-h-60 overflow-y-auto">
+                                        {activeDirReport.text}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ============================================================== */}
+      {/* 5. CARTA INTESTATA UFFICIALE PER LA STAMPA (@media print only) */}
+      {/* Questo blocco appare SOLO quando si attiva window.print()     */}
+      {/* ============================================================== */}
+      {isMedico && !(isScreenLocked && pinRecord) && (
+        <div className="print-only print-container w-full bg-white text-black p-0">
+          {/* Intestazione Clinica */}
+          <div className="print-avoid-break flex items-start justify-between border-b-2 border-[#AE9260] pb-4 mb-6">
+            <div>
+              <h1 className="text-2xl font-bold font-serif-clinical text-[#1D2C43] tracking-tight">
+                STUDIO MEDICO MARVELLI
+              </h1>
+              <p className="text-sm font-bold text-[#9C8050]">
+                Dott. Marco Marvelli
+              </p>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Specialista in Dermatologia e Venereologia
+              </p>
+              <p className="text-xs text-slate-500">
+                Viale Ionio 311, Roma · Tel: 06.87182233 · C.F. MRVMRC60H14H501K
+              </p>
+            </div>
+            {/* Logo Ufficiale nella stampa */}
+            <img
+              src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
+              alt="Logo Studio Medico Marvelli"
+              className="w-16 h-16 object-contain shrink-0"
+            />
+          </div>
+
+          {/* Box Dati Paziente */}
+          <div className="print-avoid-break bg-[#F8F9FA] border border-slate-300 rounded p-4 text-xs mb-6 grid grid-cols-2 gap-y-2">
+            <div><strong className="text-[#1D2C43]">Paziente:</strong> {patientName || 'Non indicato'}</div>
+            <div><strong className="text-[#1D2C43]">Data Visita:</strong> {formatItalianDate(visitDate)}</div>
+            <div><strong className="text-[#1D2C43]">Codice Fiscale:</strong> {patientFiscalCode || 'Non indicato'}</div>
+            <div><strong className="text-[#1D2C43]">Data di Nascita:</strong> {patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non indicata'}</div>
+            {patientClinicalNotes.trim() && (
+              <div className="col-span-2 pt-1.5 mt-1 border-t border-slate-300">
+                <strong className="text-[#1D2C43]">Note Cliniche:</strong> {patientClinicalNotes.trim()}
+              </div>
+            )}
+          </div>
+
+          {/* Titolo Documento */}
+          <h2 className="text-center font-bold text-sm uppercase tracking-wider text-[#1D2C43] border-b border-slate-200 pb-2 mb-6">
+            Relazione Clinica Dermatologica
+          </h2>
+
+          {/* Corpo del Referto */}
+          <div className="text-[13px] leading-relaxed text-[#1D2C43] whitespace-pre-wrap mb-14 text-justify">
+            {reportText}
+          </div>
+
+          {/* Luogo, Data e Riquadro Timbro e Firma Autografa */}
+          <div className="print-avoid-break flex justify-between items-end pt-8 border-t border-slate-200 text-xs">
+            <div>
+              <p className="text-slate-700">Roma, {formatItalianDate(visitDate)}</p>
+            </div>
+            <div className="text-right flex flex-col items-end">
+              <p className="font-semibold text-[#1D2C43]">Dott. Marco Marvelli</p>
+              {doctorSignature ? (
+                <img
+                  src={doctorSignature.dataUrl}
+                  alt="Firma autografa Dott. Marco Marvelli"
+                  className="mt-2 max-h-16 max-w-[210px] object-contain mix-blend-multiply"
+                />
+              ) : (
+                <>
+                  <div className="w-56 border-b border-slate-400 mt-16 mb-1.5"></div>
+                  <p className="text-[10px] text-slate-500 italic">(Spazio per Timbro e Firma autografa)</p>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 5. SCHERMATA DI BLOCCO CON PIN (Inattività 30 min / Manuale)   */}
+      {/* ============================================================== */}
+      {isScreenLocked && pinRecord && (
+        <div className="no-print fixed inset-0 z-50 bg-[#F8F9FA] flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-xl p-6 sm:p-7 space-y-5">
+            <div className="flex items-center gap-3.5 border-b border-slate-100 pb-4">
+              <img
+                src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
+                alt="Logo Studio Medico Marvelli"
+                className="w-11 h-11 object-contain shrink-0"
+              />
+              <div>
+                <h2 className="text-lg font-bold text-[#1D2C43] font-serif-clinical">
+                  Schermo Bloccato
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Inserisci il PIN numerico per continuare
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleUnlockWithPin} className="space-y-4">
+              <div>
+                <label htmlFor="unlock-pin-input" className="block text-xs font-bold text-slate-700 mb-1.5">
+                  PIN di accesso
+                </label>
+                <input
+                  id="unlock-pin-input"
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  autoFocus
+                  value={pinInput}
+                  onChange={(e) => {
+                    setPinInput(e.target.value.replace(/\D/g, ''));
+                    if (pinError) setPinError(null);
+                  }}
+                  placeholder="••••"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-4 py-2.5 text-center text-lg tracking-[0.4em] font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                />
+              </div>
+
+              {pinError && (
+                <p className="text-xs font-medium text-[#7F1D2C] bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                  {pinError}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer"
+              >
+                <Lock className="w-4 h-4 text-[#C8AC74]" />
+                <span>Sblocca</span>
+              </button>
+
+              <div className="flex items-center justify-end pt-2 border-t border-slate-100 text-xs">
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="font-semibold text-[#7F1D2C] hover:underline cursor-pointer"
+                >
+                  Esci
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Footer silenzioso e pulito per lo schermo */}
+      <footer className="no-print border-t border-slate-200 py-4 px-6 text-center text-xs text-slate-500 bg-white">
+        Studio Marvelli Suite · Progettata e sviluppata da Federico Fort. Tutti i diritti riservati.
+      </footer>
+    </div>
+  );
+}

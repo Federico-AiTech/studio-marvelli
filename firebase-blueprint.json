@@ -1,0 +1,249 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Public display profile for a registered clinician account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "description": "Clinician display username.",
+          "minLength": 2,
+          "maxLength": 50
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": ["uid", "username", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Private PII record isolated to the owning authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address.",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of record creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "DoctorSignatureRecord": {
+      "title": "DoctorSignatureRecord",
+      "description": "Uploaded handwritten signature image for automated report signing.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owning clinician UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dataUrl": {
+          "type": "string",
+          "description": "PNG data URL of the clinician signature.",
+          "minLength": 20,
+          "maxLength": 450000
+        },
+        "width": {
+          "type": "number",
+          "description": "Normalized pixel width."
+        },
+        "height": {
+          "type": "number",
+          "description": "Normalized pixel height."
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Original image filename.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of signature update."
+        }
+      },
+      "required": ["ownerId", "dataUrl", "width", "height", "fileName", "updatedAt"]
+    },
+    "PatientRecord": {
+      "title": "PatientRecord",
+      "description": "Patient demographic and clinical notes record owned by a clinician.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Owning clinician UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Patient full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "fiscalCode": {
+          "type": "string",
+          "description": "Italian Codice Fiscale.",
+          "maxLength": 16
+        },
+        "birthDate": {
+          "type": "string",
+          "description": "Patient birth date in GG/MM/AAAA format.",
+          "maxLength": 10
+        },
+        "phone": {
+          "type": "string",
+          "description": "Patient phone number.",
+          "maxLength": 30
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional clinical notes.",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of patient creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last patient update."
+        }
+      },
+      "required": ["id", "ownerId", "fullName", "fiscalCode", "birthDate", "phone", "notes", "createdAt", "updatedAt"]
+    },
+    "SavedReportRecord": {
+      "title": "SavedReportRecord",
+      "description": "Dermatological clinical report associated with a patient.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Report document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Owning clinician UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientId": {
+          "type": "string",
+          "description": "Parent patient document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visitDate": {
+          "type": "string",
+          "description": "Visit date in YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "text": {
+          "type": "string",
+          "description": "Full clinical report body.",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "clinicalNotes": {
+          "type": "string",
+          "description": "Snapshot of clinical notes at visit time.",
+          "maxLength": 2000
+        },
+        "savedAt": {
+          "type": "string",
+          "description": "ISO timestamp when report was saved.",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of report creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last report update."
+        }
+      },
+      "required": ["id", "ownerId", "patientId", "visitDate", "text", "clinicalNotes", "savedAt", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/public/profile": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public clinician username profile."
+    },
+    "/users/{userId}/private/info": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Private PII email record accessible only to the owning user."
+    },
+    "/users/{userId}/private/signature": {
+      "schema": { "$ref": "#/entities/DoctorSignatureRecord" },
+      "description": "Clinician handwritten signature image stored privately per user."
+    },
+    "/users/{userId}/patients/{patientId}": {
+      "schema": { "$ref": "#/entities/PatientRecord" },
+      "description": "Clinician-owned patient directory documents."
+    },
+    "/users/{userId}/patients/{patientId}/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/SavedReportRecord" },
+      "description": "Saved clinical reports subcollection scoped to a patient."
+    }
+  }
+}

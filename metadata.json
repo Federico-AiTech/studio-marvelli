@@ -1,0 +1,6 @@
+{
+  "name": "Studio Marvelli Suite",
+  "description": "Suite di refertazione clinica e dermatologica per lo Studio Medico Marvelli del Dott. Marco Marvelli.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

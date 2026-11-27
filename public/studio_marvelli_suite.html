@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Studio Marvelli Suite - Refertazione Clinica</title>
+  <link rel="icon" type="image/png" href="/assets/aistudio/Logo-Photoroom_fe59010a.png">
+  
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- jsPDF CDN per generazione diretta del PDF -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+  <!-- Google Fonts: Playfair Display per intestazioni di lusso e Plus Jakarta Sans per controlli -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <style>
+    body {
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      background-color: #F8F9FA;
+      color: #1D2C43;
+    }
+    .font-serif-marvelli {
+      font-family: 'Playfair Display', Georgia, serif;
+    }
+    
+    /* Regole di stampa ottimizzate per foglio A4 */
+    @media print {
+      @page {
+        size: A4 portrait;
+        margin: 16mm 16mm 16mm 16mm;
+      }
+      html, body {
+        display: block !important;
+        min-height: 0 !important;
+        height: auto !important;
+        width: 100% !important;
+        background-color: #FFFFFF !important;
+        color: #1D2C43 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        overflow: visible !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .print-only {
+        display: block !important;
+      }
+      .print-sheet {
+        border: none !important;
+        box-shadow: none !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        width: 100% !important;
+        background-color: #FFFFFF !important;
+      }
+      .print-avoid-break {
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }
+    }
+    
+    @media screen {
+      .print-only {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col justify-between">
+
+  <!-- ============================================================== -->
+  <!-- 1. INTESTAZIONE ESSENZIALE                                     -->
+  <!-- ============================================================== -->
+  <header class="no-print bg-white border-b border-slate-200 sticky top-0 z-30 shadow-xs">
+    <div class="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-start">
+      <div class="flex items-center gap-4">
+        <img src="/assets/aistudio/Logo-Photoroom_fe59010a.png" alt="Logo Studio Medico Marvelli" class="w-13 h-13 object-contain shrink-0" />
+        <span class="text-xl sm:text-2xl font-bold tracking-tight text-[#1D2C43] font-serif-marvelli">
+          Studio Marvelli Suite
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============================================================== -->
+  <!-- 2. CORPO APPLICATIVO PRINCIPALE                                -->
+  <!-- ============================================================== -->
+  <main class="no-print max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 flex-1 flex flex-col gap-6">
+
+    <!-- Notifica Fluttuante (Toast) -->
+    <div id="toastNotification" class="hidden bg-[#1D2C43] text-white text-sm px-4 py-2.5 rounded-lg shadow-md flex items-center justify-between border border-[#AE9260]/50">
+      <span id="toastText" class="font-medium">Operazione completata</span>
+      <button onclick="chiudiToast()" class="text-slate-300 hover:text-white ml-4 text-xs font-semibold">✕</button>
+    </div>
+
+    <!-- SEZIONE 1: RUBRICA PAZIENTI RAPIDA -->
+    <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
+      <div class="pb-3 mb-4 border-b border-slate-100">
+        <h2 class="text-base font-bold text-[#1D2C43] tracking-tight">
+          Crea/Seleziona Paziente
+        </h2>
+      </div>
+
+      <!-- Barra di Ricerca Pazienti -->
+      <div class="mb-4 relative" id="searchBoxContainer">
+        <div class="relative">
+          <input type="text" id="inputCercaPaziente" onfocus="mostraRisultatiRicerca()" oninput="mostraRisultatiRicerca()" placeholder="🔍 Cerca paziente per nome, cognome o codice fiscale..." class="w-full bg-slate-50 border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-medium text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40" />
+        </div>
+        <div id="listaRisultatiRicerca" class="hidden absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg max-h-64 overflow-y-auto z-20 divide-y divide-slate-100"></div>
+      </div>
+
+      <!-- Campi Anagrafici Grandi e Chiari -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div>
+          <label class="block text-xs font-bold text-slate-700 mb-1">Nome e Cognome *</label>
+          <input type="text" id="inputNome" placeholder="Es: Mario Rossi" class="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40" />
+        </div>
+        <div>
+          <label class="block text-xs font-bold text-slate-700 mb-1">Codice Fiscale</label>
+          <input type="text" id="inputCF" placeholder="Es: RSSMRA65C15H501Z" maxlength="16" class="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-mono uppercase text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40" />
+        </div>
+        <div>
+          <label class="block text-xs font-bold text-slate-700 mb-1">Data di Nascita (GG/MM/AAAA)</label>
+          <input type="text" inputmode="numeric" id="inputNascita" oninput="formattaInputNascita(this)" placeholder="GG/MM/AAAA" maxlength="10" class="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40" />
+        </div>
+        <div>
+          <label class="block text-xs font-bold text-slate-700 mb-1">Data Visita Clinica *</label>
+          <input type="date" id="inputDataVisita" class="w-full bg-[#F6F1E7]/70 border border-[#DFD0B2] rounded-lg px-3.5 py-2.5 text-sm font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40" />
+        </div>
+      </div>
+
+      <!-- Note (Opzionale) -->
+      <div class="mt-4">
+        <label class="block text-xs font-bold text-slate-700 mb-1">
+          Note
+        </label>
+        <textarea id="inputNoteCliniche" rows="2" class="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2 text-sm text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 resize-y"></textarea>
+      </div>
+
+      <!-- Pulsanti Rapidi Rubrica sotto i campi -->
+      <div class="mt-4 pt-4 border-t border-slate-100 flex items-center flex-wrap gap-2">
+        <button type="button" onclick="salvaPazienteInRubrica()" class="px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg transition-colors cursor-pointer">
+          💾 Salva in Rubrica
+        </button>
+        <button type="button" onclick="eliminaPaziente()" id="btnEliminaPaziente" class="hidden px-3.5 py-2 text-xs font-semibold text-[#7F1D2C] bg-slate-100 hover:bg-slate-200 border-2 border-[#7F1D2C] rounded-lg transition-colors cursor-pointer">
+          🗑️ Elimina
+        </button>
+      </div>
+
+      <!-- Storico Referti Salvati -->
+      <div id="boxRefertiSalvati" class="hidden mt-4 pt-4 border-t border-slate-100">
+        <h3 id="titoloRefertiSalvati" class="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2.5">Referti Salvati</h3>
+        <div id="listaRefertiSalvati" class="space-y-2 max-h-48 overflow-y-auto pr-1"></div>
+      </div>
+    </section>
+
+    <!-- SEZIONE 2: REDAZIONE REFERTO & DETTATURA VOCALE -->
+    <section class="bg-white rounded-xl border border-slate-200 p-5 shadow-xs flex flex-col gap-4">
+      <div class="pb-3 border-b border-slate-100">
+        <h2 class="text-base font-bold text-[#1D2C43] tracking-tight flex items-center gap-2.5">
+          <span class="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] inline-flex items-center justify-center font-bold">📄</span>
+          <span>Crea Referto</span>
+        </h2>
+      </div>
+
+      <!-- Pulsante Dettatura Vocale a sinistra + Svuota accanto -->
+      <div class="flex flex-wrap items-center justify-start gap-3">
+        <button type="button" id="btnDettatura" onclick="toggleDettatura()" class="w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm bg-[#1D2C43] hover:bg-[#253A59] text-white flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm">
+          <span>🎤 Avvia Dettatura Vocale</span>
+        </button>
+        <button type="button" onclick="svuotaReferto()" class="px-3.5 py-2.5 text-xs font-semibold text-slate-600 hover:text-[#1D2C43] bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer">
+          🔄 Svuota
+        </button>
+      </div>
+
+      <!-- Area di Testo -->
+      <textarea id="textareaReferto" rows="14" class="w-full bg-white border border-slate-300 rounded-xl p-4 text-[15px] sm:text-[16px] leading-relaxed text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 shadow-2xs resize-y" placeholder="Inserisci o detta qui il testo del referto..."></textarea>
+
+      <!-- Pulsanti sotto il riquadro testo -->
+      <div class="flex items-center flex-wrap gap-2 pt-1">
+        <button type="button" id="btnSalvaRefertoRubrica" onclick="salvaRefertoInRubrica()" class="px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg transition-colors cursor-pointer">
+          💾 Salva Referto
+        </button>
+        <button type="button" onclick="copiaTestoAppunti()" class="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition-colors cursor-pointer">
+          📋 Copia Testo
+        </button>
+      </div>
+    </section>
+
+    <!-- SEZIONE 3: AZIONI FINALI (STAMPA, PDF, SEGRETERIA) -->
+    <section class="bg-white rounded-xl border border-slate-200 p-5 sm:p-6 shadow-sm">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <!-- 1. Genera File PDF -->
+        <button type="button" onclick="generaPDF()" class="flex flex-col items-center justify-center gap-2.5 p-5 rounded-xl bg-[#1D2C43] hover:bg-[#253A59] text-white font-bold transition-all shadow-md cursor-pointer">
+          <span class="text-2xl text-[#C8AC74]">📄</span>
+          <span class="text-base">Genera File PDF</span>
+        </button>
+
+        <!-- 2. Invia alla Segreteria (Scarica PDF e apre bozza Gmail) -->
+        <a id="btnInviaSegreteria" href="https://mail.google.com/mail/?view=cm&fs=1&to=Federicofort90@gmail.com" target="_blank" rel="noopener noreferrer" onclick="inviaSegreteria()" class="flex flex-col items-center justify-center gap-2.5 p-5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#1D2C43] border-2 border-[#1D2C43] font-bold transition-all shadow-xs cursor-pointer text-center no-underline">
+          <span class="text-2xl">✉️</span>
+          <span class="text-base">Invia alla Segreteria</span>
+        </a>
+
+        <!-- 3. Stampa Immediata -->
+        <button type="button" onclick="stampaReferto()" class="flex flex-col items-center justify-center gap-2.5 p-5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#1D2C43] border-2 border-[#1D2C43] font-bold transition-all shadow-xs cursor-pointer">
+          <span class="text-2xl">🖨️</span>
+          <span class="text-base">Stampa Immediata (A4)</span>
+        </button>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ============================================================== -->
+  <!-- 3. CARTA INTESTATA PER STAMPA (@media print only)              -->
+  <!-- ============================================================== -->
+  <div class="print-only print-sheet w-full bg-white text-black">
+    <!-- Intestazione -->
+    <div class="flex items-start justify-between border-b-2 border-[#AE9260] pb-4 mb-6">
+      <div>
+        <h1 class="text-2xl font-bold font-serif-marvelli text-[#1D2C43] tracking-tight">
+          STUDIO MEDICO MARVELLI
+        </h1>
+        <p class="text-sm font-bold text-[#9C8050]">
+          Dott. Marco Marvelli
+        </p>
+        <p class="text-xs text-slate-600 mt-0.5">
+          Specialista in Dermatologia e Venereologia
+        </p>
+        <p class="text-xs text-slate-500">
+          Viale Ionio 311, Roma · Tel: 06.87182233 · C.F. MRVMRC60H14H501K
+        </p>
+      </div>
+      <img src="/assets/aistudio/Logo-Photoroom_fe59010a.png" alt="Logo Studio Medico Marvelli" class="w-16 h-16 object-contain shrink-0" />
+    </div>
+
+    <!-- Box Dati Paziente -->
+    <div class="bg-[#F8F9FA] border border-slate-300 rounded p-4 text-xs mb-6 grid grid-cols-2 gap-y-2">
+      <div><strong class="text-[#1D2C43]">Paziente:</strong> <span id="printNome"></span></div>
+      <div><strong class="text-[#1D2C43]">Data Visita:</strong> <span id="printDataVisita"></span></div>
+      <div><strong class="text-[#1D2C43]">Codice Fiscale:</strong> <span id="printCF"></span></div>
+      <div><strong class="text-[#1D2C43]">Data Nascita:</strong> <span id="printNascita"></span></div>
+      <div id="printNoteRow" class="hidden col-span-2 pt-1.5 mt-1 border-t border-slate-300">
+        <strong class="text-[#1D2C43]">Note Cliniche:</strong> <span id="printNote"></span>
+      </div>
+    </div>
+
+    <!-- Titolo Documento -->
+    <h2 class="text-center font-bold text-sm uppercase tracking-wider text-[#1D2C43] border-b border-slate-200 pb-2 mb-6">
+      Relazione Clinica Dermatologica
+    </h2>
+
+    <!-- Corpo del Referto -->
+    <div id="printTestoReferto" class="text-[13px] leading-relaxed text-[#1D2C43] whitespace-pre-wrap mb-16 text-justify"></div>
+
+    <!-- Data e Firma Autografa -->
+    <div class="flex justify-between items-end pt-8 border-t border-slate-200 text-xs">
+      <div>
+        <p class="text-slate-700">Roma, lì <span id="printDataFirma"></span></p>
+      </div>
+      <div class="text-right">
+        <p class="font-semibold text-[#1D2C43]">Dott. Marco Marvelli</p>
+        <div class="w-56 border-b border-slate-400 mt-16 mb-1.5"></div>
+        <p class="text-[10px] text-slate-500 italic">(Spazio per Timbro e Firma autografa)</p>
+      </div>
+    </div>
+  </div>
+
+  <footer class="no-print border-t border-slate-200 py-3 px-6 text-center text-xs text-slate-500 bg-white">
+    Studio Marvelli Suite · Progettata e sviluppata da Federico Fort. Tutti i diritti riservati.
+  </footer>
+
+  <!-- ============================================================== -->
+  <!-- 4. LOGICA JAVASCRIPT NATIVA                                    -->
+  <!-- ============================================================== -->
+  <script>
+    const EMAIL_SEGRETERIA = "Federicofort90@gmail.com";
+
+    const MODELLO_STANDARD = `MOTIVO DELLA VISITA & ANAMNESI:
+
+
+ESAME OBIETTIVO DERMATOLOGICO:
+
+
+DIAGNOSI / CONCLUSIONI:
+
+
+INDICAZIONI & TERAPIA CONSIGLIATA:
+`;
+
+    const PAZIENTI_DEFAULT = [
+      { id: "p1", fullName: "Mario Rossi", fiscalCode: "RSSMRA65C15H501Z", birthDate: "15/03/1965" },
+      { id: "p2", fullName: "Elena Bianchi", fiscalCode: "BNCELN72M48H501R", birthDate: "08/08/1972" },
+      { id: "p3", fullName: "Giuseppe Verdi", fiscalCode: "VRDGPP58A01H501T", birthDate: "01/01/1958" }
+    ];
+
+    function toItalianSlashDate(val) {
+      if (!val) return "";
+      if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        const [y, m, d] = val.split("-");
+        return `${d}/${m}/${y}`;
+      }
+      return val;
+    }
+
+    function formattaInputNascita(el) {
+      const digits = el.value.replace(/\D/g, "").slice(0, 8);
+      if (digits.length > 4) {
+        el.value = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+      } else if (digits.length > 2) {
+        el.value = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+      } else {
+        el.value = digits;
+      }
+    }
+
+    let pazienti = [];
+    let pazienteSelezionatoId = "";
+    let refertoAttivoId = "";
+    let isRegistrazioneInCorso = false;
+    let recognition = null;
+    let logoDataUrl = null;
+
+    // Precarica logo ufficiale per il PDF
+    fetch("/assets/aistudio/Logo-Photoroom_fe59010a.png")
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!blob) return;
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === "string") logoDataUrl = reader.result;
+        };
+        reader.readAsDataURL(blob);
+      })
+      .catch(() => {});
+
+    // Inizializzazione all'avvio
+    window.addEventListener("DOMContentLoaded", () => {
+      const oggi = new Date().toISOString().split("T")[0];
+      document.getElementById("inputDataVisita").value = oggi;
+      document.getElementById("textareaReferto").value = MODELLO_STANDARD;
+
+      try {
+        const salvati = localStorage.getItem("marvelli_patients_v1");
+        if (salvati) {
+          pazienti = JSON.parse(salvati).map(p => ({ ...p, birthDate: toItalianSlashDate(p.birthDate) }));
+        } else {
+          pazienti = PAZIENTI_DEFAULT;
+          localStorage.setItem("marvelli_patients_v1", JSON.stringify(pazienti));
+        }
+      } catch (e) {
+        pazienti = PAZIENTI_DEFAULT;
+      }
+
+      if (pazienti.length > 0) {
+        selezionaPaziente(pazienti[0].id, true);
+      }
+
+      document.addEventListener("mousedown", (e) => {
+        const container = document.getElementById("searchBoxContainer");
+        if (container && !container.contains(e.target)) {
+          document.getElementById("listaRisultatiRicerca").classList.add("hidden");
+        }
+      });
+
+      inizializzaRiconoscimentoVocale();
+    });
+
+    function mostraToast(messaggio) {
+      const toast = document.getElementById("toastNotification");
+      const text = document.getElementById("toastText");
+      text.textContent = messaggio;
+      toast.classList.remove("hidden");
+      setTimeout(() => {
+        toast.classList.add("hidden");
+      }, 3500);
+    }
+
+    function chiudiToast() {
+      document.getElementById("toastNotification").classList.add("hidden");
+    }
+
+    function aggiornaTestoPulsanteSalvaReferto() {
+      const btn = document.getElementById("btnSalvaRefertoRubrica");
+      if (btn) {
+        btn.textContent = refertoAttivoId ? "💾 Aggiorna Referto" : "💾 Salva Referto";
+      }
+    }
+
+    function renderStoricoReferti() {
+      const box = document.getElementById("boxRefertiSalvati");
+      const lista = document.getElementById("listaRefertiSalvati");
+      const titolo = document.getElementById("titoloRefertiSalvati");
+      const p = pazienti.find(item => item.id === pazienteSelezionatoId);
+
+      if (!p || !p.savedReports || p.savedReports.length === 0) {
+        box.classList.add("hidden");
+        lista.innerHTML = "";
+        return;
+      }
+
+      titolo.textContent = `Referti Salvati (${p.savedReports.length})`;
+      lista.innerHTML = "";
+
+      p.savedReports.forEach(rep => {
+        const row = document.createElement("div");
+        row.className = `flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg border text-xs ${
+          refertoAttivoId === rep.id ? "bg-[#F6F1E7]/80 border-[#DFD0B2]" : "bg-slate-50 border-slate-200"
+        }`;
+
+        const info = document.createElement("div");
+        info.className = "min-w-0 flex-1";
+        info.innerHTML = `<div class="font-bold text-[#1D2C43]">Visita del ${formattaDataItaliana(rep.visitDate)}</div>` +
+          (rep.clinicalNotes ? `<p class="text-slate-600 truncate mt-0.5"><strong>Note:</strong> ${rep.clinicalNotes}</p>` : "");
+
+        const actions = document.createElement("div");
+        actions.className = "flex items-center gap-1.5 shrink-0";
+
+        const btnCarica = document.createElement("button");
+        btnCarica.type = "button";
+        btnCarica.className = "px-2.5 py-1.5 rounded-md bg-white hover:bg-[#F6F1E7] border border-slate-300 text-slate-700 font-semibold cursor-pointer";
+        btnCarica.textContent = "Carica";
+        btnCarica.onclick = () => caricaRefertoSalvato(rep.id);
+
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "px-2 py-1.5 rounded-md text-rose-600 hover:bg-rose-50 cursor-pointer";
+        btnDel.textContent = "🗑️";
+        btnDel.onclick = () => eliminaRefertoSalvato(rep.id);
+
+        actions.appendChild(btnCarica);
+        actions.appendChild(btnDel);
+        row.appendChild(info);
+        row.appendChild(actions);
+        lista.appendChild(row);
+      });
+
+      box.classList.remove("hidden");
+    }
+
+    function mostraRisultatiRicerca() {
+      const query = (document.getElementById("inputCercaPaziente").value || "").trim().toLowerCase();
+      const box = document.getElementById("listaRisultatiRicerca");
+      const filtrati = pazienti.filter(p => !query || p.fullName.toLowerCase().includes(query) || (p.fiscalCode || "").toLowerCase().includes(query));
+
+      box.innerHTML = "";
+      const newBtn = document.createElement("button");
+      newBtn.type = "button";
+      newBtn.className = "w-full text-left px-4 py-2.5 text-sm font-semibold text-[#8E7346] bg-[#F6F1E7]/70 hover:bg-[#EFE6D5] flex items-center gap-2 transition-colors cursor-pointer";
+      newBtn.onclick = () => nuovoPaziente();
+      newBtn.innerHTML = `<span>+ Nuovo Paziente</span>`;
+      box.appendChild(newBtn);
+
+      if (filtrati.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "px-4 py-3 text-sm text-slate-500";
+        empty.textContent = "Nessun paziente trovato in rubrica.";
+        box.appendChild(empty);
+      } else {
+        filtrati.forEach(p => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "w-full text-left px-4 py-2.5 text-sm flex items-center justify-between hover:bg-[#F6F1E7]/60 transition-colors cursor-pointer";
+          btn.onclick = () => selezionaPaziente(p.id);
+          const count = (p.savedReports || []).length;
+          const badge = count > 0 ? `<span class="font-sans text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md mr-2">${count} ${count === 1 ? "referto" : "referti"}</span>` : "";
+          btn.innerHTML = `<span class="font-semibold text-[#1D2C43]">${p.fullName}</span><span class="text-xs font-mono text-slate-500 flex items-center">${badge}${p.fiscalCode || "Nessun CF"}</span>`;
+          box.appendChild(btn);
+        });
+      }
+      box.classList.remove("hidden");
+    }
+
+    function selezionaPaziente(id, silent = false) {
+      pazienteSelezionatoId = id;
+      refertoAttivoId = "";
+      aggiornaTestoPulsanteSalvaReferto();
+      const btnElimina = document.getElementById("btnEliminaPaziente");
+      const p = pazienti.find(item => item.id === id);
+      if (p) {
+        btnElimina.classList.remove("hidden");
+        document.getElementById("inputNome").value = p.fullName;
+        document.getElementById("inputCF").value = p.fiscalCode;
+        document.getElementById("inputNascita").value = toItalianSlashDate(p.birthDate);
+        document.getElementById("inputNoteCliniche").value = p.notes || "";
+        document.getElementById("inputCercaPaziente").value = "";
+        document.getElementById("listaRisultatiRicerca").classList.add("hidden");
+        if (!silent) mostraToast(`Paziente "${p.fullName}" caricato`);
+      } else {
+        btnElimina.classList.add("hidden");
+      }
+      renderStoricoReferti();
+    }
+
+    function nuovoPaziente() {
+      pazienteSelezionatoId = "";
+      refertoAttivoId = "";
+      aggiornaTestoPulsanteSalvaReferto();
+      document.getElementById("inputCercaPaziente").value = "";
+      document.getElementById("listaRisultatiRicerca").classList.add("hidden");
+      document.getElementById("inputNome").value = "";
+      document.getElementById("inputCF").value = "";
+      document.getElementById("inputNascita").value = "";
+      document.getElementById("inputNoteCliniche").value = "";
+      document.getElementById("btnEliminaPaziente").classList.add("hidden");
+      renderStoricoReferti();
+      mostraToast("Campi anagrafici pronti per nuovo paziente");
+    }
+
+    function salvaPazienteInRubrica() {
+      const nome = document.getElementById("inputNome").value.trim();
+      const cf = document.getElementById("inputCF").value.trim().toUpperCase();
+      const nascita = document.getElementById("inputNascita").value.trim();
+      const note = document.getElementById("inputNoteCliniche").value.trim();
+
+      if (!nome) {
+        mostraToast("Inserisci almeno il Nome e Cognome del paziente");
+        return;
+      }
+
+      if (pazienteSelezionatoId) {
+        pazienti = pazienti.map(p => p.id === pazienteSelezionatoId ? { ...p, fullName: nome, fiscalCode: cf, birthDate: nascita, notes: note } : p);
+        mostraToast(`Dati di "${nome}" aggiornati in rubrica`);
+      } else {
+        const nuovoId = "paz-" + Date.now();
+        pazienti.unshift({ id: nuovoId, fullName: nome, fiscalCode: cf, birthDate: nascita, notes: note, savedReports: [] });
+        pazienteSelezionatoId = nuovoId;
+        mostraToast(`"${nome}" salvato in rubrica`);
+      }
+
+      localStorage.setItem("marvelli_patients_v1", JSON.stringify(pazienti));
+      document.getElementById("btnEliminaPaziente").classList.remove("hidden");
+      renderStoricoReferti();
+    }
+
+    function salvaRefertoInRubrica() {
+      const nome = document.getElementById("inputNome").value.trim();
+      const cf = document.getElementById("inputCF").value.trim().toUpperCase();
+      const nascita = document.getElementById("inputNascita").value.trim();
+      const note = document.getElementById("inputNoteCliniche").value.trim();
+      const dataVisita = document.getElementById("inputDataVisita").value;
+      const testo = document.getElementById("textareaReferto").value;
+
+      if (!nome) {
+        mostraToast("Inserisci almeno Nome e Cognome del paziente prima di salvare il referto");
+        return;
+      }
+      if (!testo.trim()) {
+        mostraToast("Inserisci o detta il testo del referto prima di salvarlo");
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      if (pazienteSelezionatoId) {
+        const targetId = refertoAttivoId || "rep-" + Date.now();
+        const entry = { id: targetId, visitDate: dataVisita, text: testo, clinicalNotes: note, savedAt: nowIso };
+        pazienti = pazienti.map(p => {
+          if (p.id !== pazienteSelezionatoId) return p;
+          const existing = p.savedReports || [];
+          const has = existing.some(r => r.id === targetId);
+          const updated = has ? existing.map(r => (r.id === targetId ? entry : r)) : [entry, ...existing];
+          return { ...p, fullName: nome, fiscalCode: cf, birthDate: nascita, notes: note, savedReports: updated };
+        });
+        mostraToast(refertoAttivoId ? `Referto aggiornato nella scheda di "${nome}"` : `Referto salvato e associato a "${nome}"`);
+        refertoAttivoId = targetId;
+      } else {
+        const newPatId = "paz-" + Date.now();
+        const newRepId = "rep-" + Date.now();
+        pazienti.unshift({
+          id: newPatId,
+          fullName: nome,
+          fiscalCode: cf,
+          birthDate: nascita,
+          notes: note,
+          savedReports: [{ id: newRepId, visitDate: dataVisita, text: testo, clinicalNotes: note, savedAt: nowIso }]
+        });
+        pazienteSelezionatoId = newPatId;
+        refertoAttivoId = newRepId;
+        mostraToast(`Paziente "${nome}" salvato in rubrica con il referto`);
+      }
+
+      localStorage.setItem("marvelli_patients_v1", JSON.stringify(pazienti));
+      document.getElementById("btnEliminaPaziente").classList.remove("hidden");
+      aggiornaTestoPulsanteSalvaReferto();
+      renderStoricoReferti();
+    }
+
+    function caricaRefertoSalvato(repId) {
+      const p = pazienti.find(item => item.id === pazienteSelezionatoId);
+      const rep = p && p.savedReports ? p.savedReports.find(r => r.id === repId) : null;
+      if (!rep) return;
+      document.getElementById("textareaReferto").value = rep.text;
+      document.getElementById("inputDataVisita").value = rep.visitDate;
+      if (rep.clinicalNotes !== undefined) {
+        document.getElementById("inputNoteCliniche").value = rep.clinicalNotes;
+      }
+      refertoAttivoId = rep.id;
+      aggiornaTestoPulsanteSalvaReferto();
+      renderStoricoReferti();
+      mostraToast(`Referto del ${formattaDataItaliana(rep.visitDate)} caricato`);
+    }
+
+    function eliminaRefertoSalvato(repId) {
+      if (!pazienteSelezionatoId) return;
+      pazienti = pazienti.map(p => p.id === pazienteSelezionatoId ? { ...p, savedReports: (p.savedReports || []).filter(r => r.id !== repId) } : p);
+      if (refertoAttivoId === repId) {
+        refertoAttivoId = "";
+        aggiornaTestoPulsanteSalvaReferto();
+      }
+      localStorage.setItem("marvelli_patients_v1", JSON.stringify(pazienti));
+      renderStoricoReferti();
+      mostraToast("Referto rimosso dallo storico del paziente");
+    }
+
+    function eliminaPaziente() {
+      if (!pazienteSelezionatoId) return;
+      const p = pazienti.find(item => item.id === pazienteSelezionatoId);
+      if (p) {
+        pazienti = pazienti.filter(item => item.id !== pazienteSelezionatoId);
+        localStorage.setItem("marvelli_patients_v1", JSON.stringify(pazienti));
+        nuovoPaziente();
+        mostraToast(`"${p.fullName}" rimosso dalla rubrica`);
+      }
+    }
+
+    function caricaModelloVisita() {
+      const textarea = document.getElementById("textareaReferto");
+      if (textarea.value.trim().length > 0 && textarea.value !== MODELLO_STANDARD) {
+        if (!confirm("Sostituire il testo attuale con il modello dermatologico standard?")) {
+          return;
+        }
+      }
+      refertoAttivoId = "";
+      aggiornaTestoPulsanteSalvaReferto();
+      textarea.value = MODELLO_STANDARD;
+      mostraToast("Modello Visita Dermatologica caricato");
+    }
+
+    function svuotaReferto() {
+      if (confirm("Vuoi cancellare tutto il testo del referto?")) {
+        refertoAttivoId = "";
+        aggiornaTestoPulsanteSalvaReferto();
+        document.getElementById("textareaReferto").value = "";
+        mostraToast("Area referto svuotata");
+      }
+    }
+
+    // --- Web Speech API (Dettatura Vocale) ---
+    function inizializzaRiconoscimentoVocale() {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRecognition) {
+        console.warn("Speech Recognition non supportato in questo browser.");
+        return;
+      }
+      try {
+        recognition = new SpeechRecognition();
+        recognition.lang = "it-IT";
+        recognition.continuous = true;
+        recognition.interimResults = false;
+
+        recognition.onresult = (event) => {
+          let parlato = "";
+          for (let i = event.resultIndex; i < event.results.length; ++i) {
+            if (event.results[i].isFinal) {
+              parlato += event.results[i][0].transcript;
+            }
+          }
+          if (parlato.trim().length > 0) {
+            const area = document.getElementById("textareaReferto");
+            const sep = area.value.endsWith("\n") || area.value.length === 0 ? "" : " ";
+            area.value = area.value + sep + parlato.trim();
+            mostraToast("Trascrizione vocale acquisita");
+          }
+        };
+
+        recognition.onerror = (e) => {
+          console.warn("Errore microfono:", e.error);
+          fermaDettaturaUI();
+        };
+
+        recognition.onend = () => {
+          fermaDettaturaUI();
+        };
+      } catch (err) {
+        console.warn("Impossibile inizializzare recognition:", err);
+      }
+    }
+
+    function toggleDettatura() {
+      if (!recognition) {
+        alert("La dettatura vocale non è supportata dal browser corrente. Puoi digitare normalmente.");
+        return;
+      }
+      if (isRegistrazioneInCorso) {
+        recognition.stop();
+        fermaDettaturaUI();
+      } else {
+        try {
+          recognition.start();
+          avviaDettaturaUI();
+        } catch (e) {
+          avviaDettaturaUI();
+        }
+      }
+    }
+
+    function avviaDettaturaUI() {
+      isRegistrazioneInCorso = true;
+      const btn = document.getElementById("btnDettatura");
+      btn.className = "w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm ring-4 ring-rose-100";
+      btn.innerHTML = "<span>⏹️ Interrompi Dettatura</span>";
+      mostraToast("Dettatura avviata: parla al microfono");
+    }
+
+    function fermaDettaturaUI() {
+      isRegistrazioneInCorso = false;
+      const btn = document.getElementById("btnDettatura");
+      btn.className = "w-full sm:w-auto px-6 py-3 rounded-xl font-bold text-sm bg-[#1D2C43] hover:bg-[#253A59] text-white flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm";
+      btn.innerHTML = "<span>🎤 Avvia Dettatura Vocale</span>";
+    }
+
+    function formattaDataItaliana(dataStr) {
+      if (!dataStr) return "";
+      try {
+        if (dataStr.includes("/")) {
+          const parts = dataStr.split("/");
+          if (parts.length === 3 && parts[2].length === 4) {
+            const d = new Date(parseInt(parts[2], 10), parseInt(parts[1], 10) - 1, parseInt(parts[0], 10));
+            if (!isNaN(d.getTime())) {
+              return d.toLocaleDateString("it-IT", { day: "2-digit", month: "long", year: "numeric" });
+            }
+          }
+          return dataStr;
+        }
+        const [a, m, g] = dataStr.split("-");
+        const d = new Date(parseInt(a, 10), parseInt(m, 10) - 1, parseInt(g, 10));
+        return d.toLocaleDateString("it-IT", { day: "2-digit", month: "long", year: "numeric" });
+      } catch {
+        return dataStr;
+      }
+    }
+
+    // --- AZIONI FINALI ---
+    function stampaReferto() {
+      // Compila elementi del foglio print-only
+      document.getElementById("printNome").textContent = document.getElementById("inputNome").value || "Non specificato";
+      document.getElementById("printCF").textContent = (document.getElementById("inputCF").value || "Non specificato").toUpperCase();
+      document.getElementById("printNascita").textContent = formattaDataItaliana(document.getElementById("inputNascita").value) || "Non indicata";
+      const note = document.getElementById("inputNoteCliniche").value.trim();
+      const noteRow = document.getElementById("printNoteRow");
+      if (note) {
+        document.getElementById("printNote").textContent = note;
+        noteRow.classList.remove("hidden");
+      } else {
+        noteRow.classList.add("hidden");
+      }
+      
+      const dataVisita = document.getElementById("inputDataVisita").value;
+      const dataFmt = formattaDataItaliana(dataVisita);
+      document.getElementById("printDataVisita").textContent = dataFmt;
+      document.getElementById("printDataFirma").textContent = dataFmt;
+      document.getElementById("printTestoReferto").textContent = document.getElementById("textareaReferto").value;
+
+      window.print();
+    }
+
+    function generaPDF(silent = false) {
+      try {
+        const { jsPDF } = window.jspdf;
+        const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+
+        const pageWidth = 210;
+        const margin = 20;
+        const contentWidth = pageWidth - margin * 2;
+        let currentY = 22;
+
+        const nome = document.getElementById("inputNome").value || "Non specificato";
+        const cf = (document.getElementById("inputCF").value || "Non specificato").toUpperCase();
+        const dataVisita = document.getElementById("inputDataVisita").value;
+        const dataFmt = formattaDataItaliana(dataVisita);
+        const nascitaFmt = formattaDataItaliana(document.getElementById("inputNascita").value) || "Non indicata";
+        const testo = document.getElementById("textareaReferto").value;
+
+        // Intestazione
+        doc.setFont("times", "bold");
+        doc.setFontSize(18);
+        doc.setTextColor(29, 44, 67);
+        doc.text("STUDIO MEDICO MARVELLI", margin, currentY);
+
+        currentY += 6;
+        doc.setFont("times", "normal");
+        doc.setFontSize(12);
+        doc.setTextColor(174, 146, 96);
+        doc.text("Dott. Marco Marvelli", margin, currentY);
+
+        currentY += 5;
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(9);
+        doc.setTextColor(100, 116, 139);
+        doc.text("Specialista in Dermatologia e Venereologia  |  Viale Ionio 311, Roma", margin, currentY);
+
+        currentY += 4;
+        doc.text("Tel: 06.87182233  |  Codice Fiscale: MRVMRC60H14H501K", margin, currentY);
+
+        if (logoDataUrl) {
+          doc.addImage(logoDataUrl, "PNG", pageWidth - margin - 20, 14, 20, 20);
+        }
+
+        // Linea orizzontale dorata
+        currentY += 5;
+        doc.setDrawColor(174, 146, 96);
+        doc.setLineWidth(0.6);
+        doc.line(margin, currentY, pageWidth - margin, currentY);
+
+        // Box Paziente (+ Note Cliniche opzionali)
+        currentY += 8;
+        const noteCliniche = document.getElementById("inputNoteCliniche").value.trim();
+        const splitNote = noteCliniche ? doc.splitTextToSize(`Note Cliniche: ${noteCliniche}`, contentWidth - 8) : [];
+        const boxHeight = 24 + (splitNote.length > 0 ? splitNote.length * 4.5 + 3 : 0);
+
+        doc.setFillColor(248, 249, 250);
+        doc.setDrawColor(226, 232, 240);
+        doc.rect(margin, currentY, contentWidth, boxHeight, "FD");
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9);
+        doc.setTextColor(29, 44, 67);
+        doc.text("DATI DEL PAZIENTE", margin + 4, currentY + 6);
+
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.text(`Paziente: ${nome}`, margin + 4, currentY + 12);
+        doc.text(`Cod. Fiscale: ${cf}`, margin + 4, currentY + 18);
+        doc.text(`Data Nascita: ${nascitaFmt}`, margin + 95, currentY + 12);
+        doc.text(`Data Visita: ${dataFmt}`, margin + 95, currentY + 18);
+
+        if (splitNote.length > 0) {
+          doc.setFontSize(9);
+          doc.setTextColor(71, 85, 105);
+          doc.text(splitNote, margin + 4, currentY + 24);
+        }
+
+        currentY += boxHeight + 8;
+
+        // Titolo
+        doc.setFont("times", "bold");
+        doc.setFontSize(13);
+        doc.setTextColor(29, 44, 67);
+        doc.text("RELAZIONE CLINICA E DERMATOLOGICA", margin, currentY);
+
+        currentY += 7;
+
+        // Testo
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.setTextColor(29, 44, 67);
+
+        const splitReport = doc.splitTextToSize(testo || "Nessun testo refertato.", contentWidth);
+        doc.text(splitReport, margin, currentY);
+
+        // Firma e Timbro classica a penna
+        const textHeight = splitReport.length * 5;
+        currentY = Math.max(currentY + textHeight + 15, 235);
+
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(9);
+        doc.setTextColor(100, 116, 139);
+        doc.text(`Roma, lì ${dataFmt}`, margin, currentY + 10);
+
+        const signatureX = pageWidth - margin - 75;
+        doc.text("Il Medico Specialista", signatureX, currentY);
+        doc.setFont("times", "bold");
+        doc.setFontSize(10);
+        doc.setTextColor(29, 44, 67);
+        doc.text("Dott. Marco Marvelli", signatureX, currentY + 5);
+
+        doc.setDrawColor(148, 163, 184);
+        doc.setLineWidth(0.4);
+        doc.line(signatureX, currentY + 22, pageWidth - margin, currentY + 22);
+
+        doc.setFont("helvetica", "italic");
+        doc.setFontSize(8);
+        doc.setTextColor(148, 163, 184);
+        doc.text("(Timbro e Firma autografa)", signatureX + 15, currentY + 26);
+
+        const filename = `Referto_Marvelli_${nome.trim().replace(/\s+/g, "_")}_${dataVisita}.pdf`;
+        doc.save(filename);
+        if (!silent) {
+          mostraToast(`PDF "${filename}" scaricato`);
+        }
+        return filename;
+      } catch (e) {
+        console.error("Errore PDF:", e);
+        mostraToast("Errore nella generazione del file PDF");
+        return null;
+      }
+    }
+
+    function inviaSegreteria() {
+      const nome = document.getElementById("inputNome").value || "Paziente";
+      const cf = (document.getElementById("inputCF").value || "Non indicato").toUpperCase();
+      const nascita = formattaDataItaliana(document.getElementById("inputNascita").value) || "Non indicata";
+      const dataVisita = document.getElementById("inputDataVisita").value;
+      const dataFmt = formattaDataItaliana(dataVisita);
+      const note = document.getElementById("inputNoteCliniche").value.trim();
+
+      const savedFilename = generaPDF(true);
+      const pdfName = savedFilename || `Referto_Marvelli_${nome.trim().replace(/\s+/g, "_")}_${dataVisita}.pdf`;
+
+      const subjectText = `Referto Visita Dermatologica - ${nome} - ${dataVisita}`;
+      const noteLine = note ? `\nNote Cliniche: ${note}` : "";
+      const shortBody = `Referto Visita Dermatologica in allegato (${pdfName}).
+
+DATI PAZIENTE:
+Paziente: ${nome}
+Codice Fiscale: ${cf}
+Data di Nascita: ${nascita}
+Data Visita: ${dataFmt}${noteLine}`;
+
+      const link = document.getElementById("btnInviaSegreteria");
+      link.href = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(EMAIL_SEGRETERIA)}&su=${encodeURIComponent(subjectText)}&body=${encodeURIComponent(shortBody)}`;
+
+      if (savedFilename) {
+        mostraToast(`PDF "${savedFilename}" scaricato: allegalo nella bozza Gmail appena aperta`);
+      } else {
+        mostraToast(`Bozza Gmail aperta per ${EMAIL_SEGRETERIA}`);
+      }
+    }
+
+    function copiaTestoAppunti() {
+      const nome = document.getElementById("inputNome").value;
+      const cf = document.getElementById("inputCF").value;
+      const dataVisita = document.getElementById("inputDataVisita").value;
+      const note = document.getElementById("inputNoteCliniche").value.trim();
+      const testo = document.getElementById("textareaReferto").value;
+
+      const noteLine = note ? `\nNote Cliniche: ${note}` : "";
+      const fullText = `STUDIO MEDICO MARVELLI - DOTT. MARCO MARVELLI
+Viale Ionio 311, Roma
+
+Paziente: ${nome}
+Codice Fiscale: ${cf}
+Data Visita: ${dataVisita}${noteLine}
+
+${testo}`;
+
+      navigator.clipboard.writeText(fullText).then(() => {
+        mostraToast("Testo copiato negli appunti!");
+      });
+    }
+  </script>
+</body>
+</html>

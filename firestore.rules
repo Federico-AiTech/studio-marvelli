@@ -1,0 +1,183 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'username', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSignature(data, userId) {
+      return data.keys().hasAll(['ownerId', 'dataUrl', 'width', 'height', 'fileName', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'dataUrl', 'width', 'height', 'fileName', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId
+        && data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 450000
+        && data.width is number && data.width > 0 && data.width <= 2000
+        && data.height is number && data.height > 0 && data.height <= 2000
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPatient(data, userId, patientId) {
+      return data.keys().hasAll(['id', 'ownerId', 'fullName', 'fiscalCode', 'birthDate', 'phone', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'fullName', 'fiscalCode', 'birthDate', 'phone', 'notes', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == patientId
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.fiscalCode is string && data.fiscalCode.size() <= 16
+        && data.birthDate is string && data.birthDate.size() <= 10
+        && data.phone is string && data.phone.size() <= 30
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data, userId, patientId, reportId) {
+      return data.keys().hasAll(['id', 'ownerId', 'patientId', 'visitDate', 'text', 'clinicalNotes', 'savedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'patientId', 'visitDate', 'text', 'clinicalNotes', 'savedAt', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == reportId
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId
+        && data.patientId is string && data.patientId.size() >= 1 && data.patientId.size() <= 128 && data.patientId == patientId
+        && data.visitDate is string && data.visitDate.size() == 10 && data.visitDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 20000
+        && data.clinicalNotes is string && data.clinicalNotes.size() <= 2000
+        && data.savedAt is string && data.savedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/public/profile {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /users/{userId}/private/info {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidPrivateInfo(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidPrivateInfo(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /users/{userId}/private/signature {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidSignature(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidSignature(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['dataUrl', 'width', 'height', 'fileName', 'updatedAt'])
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId);
+    }
+
+    match /users/{userId}/patients/{patientId} {
+      allow get: if isValidId(userId) && isValidId(patientId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && isValidId(patientId)
+        && isVerifiedOwner(userId)
+        && isValidPatient(incoming(), userId, patientId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isValidId(patientId)
+        && isVerifiedOwner(userId)
+        && isValidPatient(incoming(), userId, patientId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'fiscalCode', 'birthDate', 'phone', 'notes', 'updatedAt'])
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && isValidId(patientId) && isVerifiedOwner(userId);
+
+      match /reports/{reportId} {
+        allow get: if isValidId(userId) && isValidId(patientId) && isValidId(reportId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId)/patients/$(patientId));
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(patientId) && isValidId(reportId)
+          && isVerifiedOwner(userId)
+          && isValidReport(incoming(), userId, patientId, reportId)
+          && exists(/databases/$(database)/documents/users/$(userId)/patients/$(patientId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(patientId) && isValidId(reportId)
+          && isVerifiedOwner(userId)
+          && isValidReport(incoming(), userId, patientId, reportId)
+          && exists(/databases/$(database)/documents/users/$(userId)/patients/$(patientId))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['visitDate', 'text', 'clinicalNotes', 'savedAt', 'updatedAt'])
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().patientId == existing().patientId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(patientId) && isValidId(reportId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId)/patients/$(patientId));
+      }
+    }
+  }
+}
