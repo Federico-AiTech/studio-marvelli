@@ -30,6 +30,7 @@ import {
   Clock,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   LogOut,
   Pencil,
   Database,
@@ -378,6 +379,8 @@ export default function App() {
   patientsRef.current = patients;
 
   // Account: Modifica Email e Password in Impostazioni
+  const [showEmailDropdown, setShowEmailDropdown] = useState<boolean>(false);
+  const [showPasswordDropdown, setShowPasswordDropdown] = useState<boolean>(false);
   const [newAccountEmail, setNewAccountEmail] = useState<string>('');
   const [emailConfirmPassword, setEmailConfirmPassword] = useState<string>('');
   const [emailChangeLoading, setEmailChangeLoading] = useState<boolean>(false);
@@ -2837,150 +2840,180 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {/* Cambia Email */}
-                    <form
-                      onSubmit={handleChangeAccountEmail}
-                      className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-col gap-2.5"
+                <div className="space-y-3">
+                  {/* Dropdown Cambia Email */}
+                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowEmailDropdown((prev) => !prev);
+                        if (!showEmailDropdown && emailChangeStatus) setEmailChangeStatus(null);
+                      }}
+                      className="w-full px-4 py-3 flex items-center justify-between text-xs font-bold text-[#1D2C43] bg-white hover:bg-slate-50 transition-colors cursor-pointer"
                     >
-                      <h5 className="text-xs font-bold text-[#1D2C43]">Cambia Email</h5>
-                      <div>
-                        <label htmlFor="settings-new-email" className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Nuova email
-                        </label>
-                        <input
-                          id="settings-new-email"
-                          type="email"
-                          required
-                          value={newAccountEmail}
-                          onChange={(e) => {
-                            setNewAccountEmail(e.target.value);
-                            if (emailChangeStatus) setEmailChangeStatus(null);
-                          }}
-                          placeholder="nuova@email.it"
-                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="settings-email-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Password account *
-                        </label>
-                        <input
-                          id="settings-email-password"
-                          type="password"
-                          required
-                          value={emailConfirmPassword}
-                          onChange={(e) => {
-                            setEmailConfirmPassword(e.target.value);
-                            if (emailChangeStatus) setEmailChangeStatus(null);
-                          }}
-                          placeholder="Inserisci la tua password"
-                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                        />
-                      </div>
+                      <span>Cambia Email</span>
+                      <ChevronDown className={`w-4 h-4 text-slate-500 transition-transform ${showEmailDropdown ? 'rotate-180' : ''}`} />
+                    </button>
 
-                      {emailChangeStatus && (
-                        <p
-                          className={`text-[11px] rounded-lg px-2.5 py-2 border ${
-                            emailChangeStatus.type === 'success'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                              : 'bg-rose-50 border-rose-200 text-[#7F1D2C]'
-                          }`}
-                        >
-                          {emailChangeStatus.text}
-                        </p>
-                      )}
-
-                      <button
-                        type="submit"
-                        disabled={emailChangeLoading}
-                        className="mt-auto w-full py-2 px-3 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                    {showEmailDropdown && (
+                      <form
+                        onSubmit={handleChangeAccountEmail}
+                        className="p-4 border-t border-slate-100 flex flex-col gap-3 bg-slate-50/50"
                       >
-                        {emailChangeLoading ? 'Invio in corso...' : 'Aggiorna Email'}
-                      </button>
-                    </form>
+                        <div>
+                          <label htmlFor="settings-new-email" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Nuova email
+                          </label>
+                          <input
+                            id="settings-new-email"
+                            type="email"
+                            required
+                            value={newAccountEmail}
+                            onChange={(e) => {
+                              setNewAccountEmail(e.target.value);
+                              if (emailChangeStatus) setEmailChangeStatus(null);
+                            }}
+                            placeholder="nuova@email.it"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="settings-email-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Password account *
+                          </label>
+                          <input
+                            id="settings-email-password"
+                            type="password"
+                            required
+                            value={emailConfirmPassword}
+                            onChange={(e) => {
+                              setEmailConfirmPassword(e.target.value);
+                              if (emailChangeStatus) setEmailChangeStatus(null);
+                            }}
+                            placeholder="Inserisci la tua password"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                        </div>
 
-                    {/* Cambia Password */}
-                    <form
-                      onSubmit={handleChangeAccountPassword}
-                      className="bg-white border border-slate-200 rounded-lg p-3.5 flex flex-col gap-2.5"
-                    >
-                      <h5 className="text-xs font-bold text-[#1D2C43]">Cambia Password</h5>
-                      <div>
-                        <label htmlFor="settings-old-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Vecchia password *
-                        </label>
-                        <input
-                          id="settings-old-password"
-                          type="password"
-                          required
-                          value={oldAccountPassword}
-                          onChange={(e) => {
-                            setOldAccountPassword(e.target.value);
-                            if (passwordChangeStatus) setPasswordChangeStatus(null);
-                          }}
-                          placeholder="Password attuale"
-                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="settings-new-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Nuova password *
-                        </label>
-                        <input
-                          id="settings-new-password"
-                          type="password"
-                          required
-                          minLength={6}
-                          value={newAccountPassword}
-                          onChange={(e) => {
-                            setNewAccountPassword(e.target.value);
-                            if (passwordChangeStatus) setPasswordChangeStatus(null);
-                          }}
-                          placeholder="Almeno 6 caratteri"
-                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="settings-confirm-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
-                          Conferma nuova password *
-                        </label>
-                        <input
-                          id="settings-confirm-password"
-                          type="password"
-                          required
-                          minLength={6}
-                          value={confirmNewAccountPassword}
-                          onChange={(e) => {
-                            setConfirmNewAccountPassword(e.target.value);
-                            if (passwordChangeStatus) setPasswordChangeStatus(null);
-                          }}
-                          placeholder="Ripeti nuova password"
-                          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                        />
-                      </div>
+                        {emailChangeStatus && (
+                          <p
+                            className={`text-[11px] rounded-lg px-2.5 py-2 border ${
+                              emailChangeStatus.type === 'success'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-rose-50 border-rose-200 text-[#7F1D2C]'
+                            }`}
+                          >
+                            {emailChangeStatus.text}
+                          </p>
+                        )}
 
-                      {passwordChangeStatus && (
-                        <p
-                          className={`text-[11px] rounded-lg px-2.5 py-2 border ${
-                            passwordChangeStatus.type === 'success'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                              : 'bg-rose-50 border-rose-200 text-[#7F1D2C]'
-                          }`}
+                        <button
+                          type="submit"
+                          disabled={emailChangeLoading}
+                          className="w-full py-2 px-3 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
                         >
-                          {passwordChangeStatus.text}
-                        </p>
-                      )}
-
-                      <button
-                        type="submit"
-                        disabled={passwordChangeLoading}
-                        className="mt-auto w-full py-2 px-3 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
-                      >
-                        {passwordChangeLoading ? 'Salvataggio...' : 'Aggiorna Password'}
-                      </button>
-                    </form>
+                          {emailChangeLoading ? 'Invio in corso...' : 'Aggiorna Email'}
+                        </button>
+                      </form>
+                    )}
                   </div>
+
+                  {/* Dropdown Cambia Password */}
+                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowPasswordDropdown((prev) => !prev);
+                        if (!showPasswordDropdown && passwordChangeStatus) setPasswordChangeStatus(null);
+                      }}
+                      className="w-full px-4 py-3 flex items-center justify-between text-xs font-bold text-[#1D2C43] bg-white hover:bg-slate-50 transition-colors cursor-pointer"
+                    >
+                      <span>Cambia Password</span>
+                      <ChevronDown className={`w-4 h-4 text-slate-500 transition-transform ${showPasswordDropdown ? 'rotate-180' : ''}`} />
+                    </button>
+
+                    {showPasswordDropdown && (
+                      <form
+                        onSubmit={handleChangeAccountPassword}
+                        className="p-4 border-t border-slate-100 flex flex-col gap-3 bg-slate-50/50"
+                      >
+                        <div>
+                          <label htmlFor="settings-old-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Vecchia password *
+                          </label>
+                          <input
+                            id="settings-old-password"
+                            type="password"
+                            required
+                            value={oldAccountPassword}
+                            onChange={(e) => {
+                              setOldAccountPassword(e.target.value);
+                              if (passwordChangeStatus) setPasswordChangeStatus(null);
+                            }}
+                            placeholder="Password attuale"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="settings-new-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Nuova password *
+                          </label>
+                          <input
+                            id="settings-new-password"
+                            type="password"
+                            required
+                            minLength={6}
+                            value={newAccountPassword}
+                            onChange={(e) => {
+                              setNewAccountPassword(e.target.value);
+                              if (passwordChangeStatus) setPasswordChangeStatus(null);
+                            }}
+                            placeholder="Almeno 6 caratteri"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="settings-confirm-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Conferma nuova password *
+                          </label>
+                          <input
+                            id="settings-confirm-password"
+                            type="password"
+                            required
+                            minLength={6}
+                            value={confirmNewAccountPassword}
+                            onChange={(e) => {
+                              setConfirmNewAccountPassword(e.target.value);
+                              if (passwordChangeStatus) setPasswordChangeStatus(null);
+                            }}
+                            placeholder="Ripeti nuova password"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                        </div>
+
+                        {passwordChangeStatus && (
+                          <p
+                            className={`text-[11px] rounded-lg px-2.5 py-2 border ${
+                              passwordChangeStatus.type === 'success'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-rose-50 border-rose-200 text-[#7F1D2C]'
+                            }`}
+                          >
+                            {passwordChangeStatus.text}
+                          </p>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={passwordChangeLoading}
+                          className="w-full py-2 px-3 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          {passwordChangeLoading ? 'Salvataggio...' : 'Aggiorna Password'}
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {isMedico && (
