@@ -24,6 +24,14 @@ export default defineConfig(({ mode }) => {
     DEFAULT_SUPABASE_ANON_KEY
   ).trim();
 
+  const openRouterKey = (
+    process.env.OPENROUTER_API_KEY ||
+    env.OPENROUTER_API_KEY ||
+    process.env.VITE_OPENROUTER_API_KEY ||
+    env.VITE_OPENROUTER_API_KEY ||
+    ''
+  ).trim();
+
   return {
     plugins: [react(), tailwindcss()],
     define: {
@@ -31,6 +39,8 @@ export default defineConfig(({ mode }) => {
       'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(anonKey),
       'process.env.SUPABASE_URL': JSON.stringify(normalizedUrl),
       'process.env.SUPABASE_ANON_KEY': JSON.stringify(anonKey),
+      'import.meta.env.VITE_OPENROUTER_API_KEY': JSON.stringify(openRouterKey),
+      'process.env.OPENROUTER_API_KEY': JSON.stringify(openRouterKey),
     },
     resolve: {
       alias: {

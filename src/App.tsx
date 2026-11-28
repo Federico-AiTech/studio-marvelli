@@ -35,9 +35,17 @@ import {
   Pencil,
   Database,
   Download,
-  Lock
+  Lock,
+  Sparkles,
+  Loader2
 } from 'lucide-react';
 import jsPDF from 'jspdf';
+
+declare const process: {
+  env: {
+    OPENROUTER_API_KEY?: string;
+  };
+};
 import type { User as SupabaseUser } from '@supabase/supabase-js';
 import {
   supabase,
@@ -261,14 +269,16 @@ const parseReportMeta = (row: SupabaseReportRow): { visitDate: string; clinicalN
   };
 };
 
-// Converte eventuale formato ISO YYYY-MM-DD in formato italiano GG/MM/AAAA
+// Converte eventuale formato ISO YYYY-MM-DD (o timestamp) in formato italiano GG/MM/AAAA
 const toItalianSlashDate = (val?: string): string => {
   if (!val) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
-    const [y, m, d] = val.split('-');
+  const trimmed = val.trim();
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$/);
+  if (isoMatch) {
+    const [, y, m, d] = isoMatch;
     return `${d}/${m}/${y}`;
   }
-  return val;
+  return trimmed;
 };
 
 // Converte eventuale formato italiano GG/MM/AAAA in formato ISO YYYY-MM-DD
@@ -309,9 +319,13 @@ const mapSupabasePatientRow = (
         ? row.fiscal_code
         : '';
   const birthRaw =
-    typeof row.birth_date === 'string' && row.birth_date
-      ? row.birth_date
-      : extraMeta?.birthDate || '';
+    typeof row.birth_date === 'string' && row.birth_date.trim()
+      ? row.birth_date.trim()
+      : typeof row.date_of_birth === 'string' && row.date_of_birth.trim()
+        ? row.date_of_birth.trim()
+        : typeof row.birthDate === 'string' && row.birthDate.trim()
+          ? row.birthDate.trim()
+          : extraMeta?.birthDate || '';
   const notesRaw =
     typeof row.notes === 'string' && row.notes
       ? row.notes
@@ -391,6 +405,8 @@ export default function App() {
   const [reportText, setReportText] = useState<string>('');
   const [activeReportId, setActiveReportId] = useState<string>('');
   const [timelineSelectedId, setTimelineSelectedId] = useState<string>('');
+  const [isRewritingReport, setIsRewritingReport] = useState<boolean>(false);
+  const [rewriteError, setRewriteError] = useState<string | null>(null);
 
   // Email Segreteria (confermata dall'utente)
   const secretaryEmail = 'Federicofort90@gmail.com';
@@ -527,6 +543,8 @@ export default function App() {
       setUserRole('segreteria');
       setRoleError(null);
       setRoleReady(true);
+      setIsRewritingReport(false);
+      setRewriteError(null);
     };
 
     supabase.auth.getSession().then(({ data }) => {
@@ -1702,7 +1720,103 @@ export default function App() {
     setConfirmAction(null);
     setActiveReportId('');
     setReportText('');
+    setRewriteError(null);
     showNotification('Area referto svuotata');
+  };
+
+  // --- RISCRITTURA ASSISTITA REFERTO (Solo Medico, OpenRouter) ---
+  const handleRewriteReport = async () => {
+    if (!isMedico || isRewritingReport) return;
+
+    const draftText = reportText.trim();
+    if (!draftText) {
+      showNotification('Inserisci o detta il testo del referto prima di riscriverlo');
+      return;
+    }
+
+    setRewriteError(null);
+
+    const apiKey = (
+      import.meta.env.VITE_OPENROUTER_API_KEY ||
+      process.env.OPENROUTER_API_KEY ||
+      ''
+    ).trim();
+
+    if (!apiKey) {
+      setRewriteError(
+        'Chiave API OpenRouter mancante: configura OPENROUTER_API_KEY (o VITE_OPENROUTER_API_KEY) nelle variabili d’ambiente per utilizzare "Riscrivi meglio".'
+      );
+      return;
+    }
+
+    const systemPrompt =
+      "Sei un esperto assistente medico dermatologico con esperienza decennale. Riscrivi la bozza di referto in un UNICO paragrafo continuo in italiano clinico chiaro e scorrevole, mantenendo rigorosamente solo i dati presenti nel testo originale senza aggiungere o inventare nulla. NON inserire titoli, intestazioni o etichette (niente 'Referto Dermatologico', 'Oggetto', 'Esame obiettivo', 'Conclusione', 'Indicazioni' o simili), NON usare elenchi puntati, NON andare a capo e NON usare formattazione markdown come asterischi (**). Restituisci solo il singolo paragrafo di testo piano.";
+
+    const requestRewrite = async (model: string) => {
+      return fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: draftText },
+          ],
+        }),
+      });
+    };
+
+    setIsRewritingReport(true);
+    try {
+      let response = await requestRewrite('openrouter/free');
+
+      if (!response.ok) {
+        response = await requestRewrite('google/gemma-3-27b-it:free');
+      }
+
+      const payload = (await response.json().catch(() => null)) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        error?: { message?: string };
+      } | null;
+
+      if (!response.ok) {
+        const apiErrMsg = payload?.error?.message;
+        if (response.status === 401 || response.status === 403) {
+          setRewriteError('Chiave API OpenRouter non valida o non autorizzata.');
+        } else if (response.status === 429 || response.status === 503) {
+          setRewriteError(
+            'Servizio di riscrittura temporaneamente occupato. Riprova tra qualche istante.'
+          );
+        } else {
+          setRewriteError(
+            apiErrMsg
+              ? `Errore durante la riscrittura del referto: ${apiErrMsg}`
+              : `Errore durante la riscrittura del referto (HTTP ${response.status}).`
+          );
+        }
+        return;
+      }
+
+      const rewrittenText = (payload?.choices?.[0]?.message?.content || '').trim();
+      if (!rewrittenText) {
+        setRewriteError(
+          'La risposta ricevuta non contiene testo valido. Riprova tra qualche istante.'
+        );
+        return;
+      }
+
+      setReportText(rewrittenText);
+      showNotification('Referto riscritto: rivedi il testo prima di salvare');
+    } catch {
+      setRewriteError(
+        'Impossibile contattare il servizio di riscrittura. Verifica la connessione e riprova.'
+      );
+    } finally {
+      setIsRewritingReport(false);
+    }
   };
 
   // --- DETTATURA VOCALE ---
@@ -1738,28 +1852,50 @@ export default function App() {
   const formatItalianDate = (dateStr: string) => {
     if (!dateStr) return '';
     try {
-      if (dateStr.includes('/')) {
-        const parts = dateStr.split('/');
+      const normalized = dateStr.trim().replace(/T.*$/, '');
+      if (normalized.includes('/')) {
+        const parts = normalized.split('/');
         if (parts.length === 3 && parts[2].length === 4) {
           const d = new Date(parseInt(parts[2], 10), parseInt(parts[1], 10) - 1, parseInt(parts[0], 10));
           if (!isNaN(d.getTime())) {
             return d.toLocaleDateString('it-IT', { day: '2-digit', month: 'long', year: 'numeric' });
           }
         }
-        return dateStr;
+        return normalized;
       }
-      const parts = dateStr.split('-');
+      const parts = normalized.split('-');
       if (parts.length === 3) {
         const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
         if (!isNaN(d.getTime())) {
           return d.toLocaleDateString('it-IT', { day: '2-digit', month: 'long', year: 'numeric' });
         }
       }
-      return dateStr;
+      return normalized;
     } catch {
       return dateStr;
     }
   };
+
+  const selectedPatientBirthRaw = (() => {
+    const manual = patientBirthDate.trim();
+    if (manual) return manual;
+    if (!currentPatient) return '';
+    const record = currentPatient as unknown as Record<string, unknown>;
+    if (typeof record.birth_date === 'string' && record.birth_date.trim()) {
+      return record.birth_date.trim();
+    }
+    if (typeof record.date_of_birth === 'string' && record.date_of_birth.trim()) {
+      return record.date_of_birth.trim();
+    }
+    if (typeof record.birthDate === 'string' && record.birthDate.trim()) {
+      return record.birthDate.trim();
+    }
+    return '';
+  })();
+
+  const formattedSelectedBirthDate = selectedPatientBirthRaw
+    ? formatItalianDate(selectedPatientBirthRaw)
+    : 'Non indicata';
 
   // --- AZIONI FINALI ---
   // 1. Stampa Immediata (apre la scheda desktop di anteprima stampa tramite window.print)
@@ -1862,7 +1998,7 @@ export default function App() {
       doc.setFontSize(10);
       const nomePaz = patientName || 'Non specificato';
       const cfPaz = patientFiscalCode ? patientFiscalCode.toUpperCase() : 'Non specificato';
-      const nascitaPaz = patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non specificata';
+      const nascitaPaz = formattedSelectedBirthDate;
       const dataVis = formatItalianDate(visitDate);
 
       doc.text(`Paziente: ${nomePaz}`, margin + 4, currentY + 12);
@@ -1882,7 +2018,7 @@ export default function App() {
       doc.setFont('times', 'bold');
       doc.setFontSize(13);
       doc.setTextColor(29, 44, 67);
-      doc.text('RELAZIONE CLINICA E DERMATOLOGICA', margin, currentY);
+      doc.text('REFERTO CLINICO', margin, currentY);
 
       currentY += 7;
 
@@ -1967,7 +2103,7 @@ export default function App() {
 DATI PAZIENTE:
 Paziente: ${patientName || 'Non indicato'}
 Codice Fiscale: ${patientFiscalCode || 'Non indicato'}
-Data di Nascita: ${patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non indicata'}
+Data di Nascita: ${formattedSelectedBirthDate}
 Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
 
     return `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(secretaryEmail)}&su=${encodeURIComponent(subjectText)}&body=${encodeURIComponent(shortBody)}`;
@@ -2709,14 +2845,17 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
             <div className="relative">
               <textarea
                 value={reportText}
-                onChange={(e) => setReportText(e.target.value)}
+                onChange={(e) => {
+                  setReportText(e.target.value);
+                  if (rewriteError) setRewriteError(null);
+                }}
                 placeholder="Inserisci o detta qui il testo della visita dermatologica..."
                 rows={14}
                 className="w-full bg-white border border-slate-300 rounded-xl p-4 text-[15px] sm:text-[16px] leading-relaxed text-[#1D2C43] font-normal focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] shadow-2xs resize-y"
               />
             </div>
 
-            {/* Pulsante Salva Referto sotto il riquadro testo */}
+            {/* Pulsante Salva Referto e Riscrivi meglio sotto il riquadro testo */}
             <div className="flex items-center flex-wrap gap-2.5 pt-1">
               <button
                 type="button"
@@ -2727,7 +2866,42 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 <BookmarkCheck className="w-4 h-4 text-[#1D2C43]" />
                 <span>{activeReportId ? 'Aggiorna Referto' : 'Salva Referto'}</span>
               </button>
+
+              <button
+                type="button"
+                onClick={handleRewriteReport}
+                disabled={isRewritingReport}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#1D2C43] rounded-lg transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                title="Riscrivi e riordina la bozza del referto"
+              >
+                {isRewritingReport ? (
+                  <Loader2 className="w-4 h-4 text-[#9C8050] animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4 text-[#9C8050]" />
+                )}
+                <span>{isRewritingReport ? 'Riscrittura in corso...' : 'Riscrivi meglio'}</span>
+              </button>
             </div>
+
+            {rewriteError && (
+              <div
+                role="alert"
+                className="rounded-lg bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-[#7F1D2C] flex items-start justify-between gap-2.5"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#7F1D2C]" />
+                  <span className="font-medium">{rewriteError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRewriteError(null)}
+                  className="text-[#7F1D2C] hover:opacity-75 cursor-pointer shrink-0"
+                  aria-label="Chiudi avviso"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </section>
         )}
 
@@ -2850,7 +3024,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                     <div><strong className="text-slate-700">Paziente:</strong> {patientName || 'Non indicato'}</div>
                     <div><strong className="text-slate-700">Data Visita:</strong> {formatItalianDate(visitDate)}</div>
                     <div><strong className="text-slate-700">Codice Fiscale:</strong> {patientFiscalCode || 'Non indicato'}</div>
-                    <div><strong className="text-slate-700">Data Nascita:</strong> {patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non indicata'}</div>
+                    <div><strong className="text-slate-700">Data Nascita:</strong> {formattedSelectedBirthDate}</div>
                     {patientClinicalNotes.trim() && (
                       <div className="col-span-2 pt-1.5 mt-1 border-t border-slate-200">
                         <strong className="text-slate-700">Note Cliniche:</strong> {patientClinicalNotes.trim()}
@@ -2860,7 +3034,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
 
                   {/* Titolo Referto */}
                   <h4 className="text-sm font-bold uppercase tracking-wide text-center text-[#1D2C43] border-b border-slate-200 pb-2 mb-4">
-                    Relazione Clinica Dermatologica
+                    REFERTO CLINICO
                   </h4>
 
                   {/* Testo Referto */}
@@ -4070,7 +4244,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
             <div><strong className="text-[#1D2C43]">Paziente:</strong> {patientName || 'Non indicato'}</div>
             <div><strong className="text-[#1D2C43]">Data Visita:</strong> {formatItalianDate(visitDate)}</div>
             <div><strong className="text-[#1D2C43]">Codice Fiscale:</strong> {patientFiscalCode || 'Non indicato'}</div>
-            <div><strong className="text-[#1D2C43]">Data di Nascita:</strong> {patientBirthDate ? formatItalianDate(patientBirthDate) : 'Non indicata'}</div>
+            <div><strong className="text-[#1D2C43]">Data di Nascita:</strong> {formattedSelectedBirthDate}</div>
             {patientClinicalNotes.trim() && (
               <div className="col-span-2 pt-1.5 mt-1 border-t border-slate-300">
                 <strong className="text-[#1D2C43]">Note Cliniche:</strong> {patientClinicalNotes.trim()}
@@ -4080,7 +4254,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
 
           {/* Titolo Documento */}
           <h2 className="text-center font-bold text-sm uppercase tracking-wider text-[#1D2C43] border-b border-slate-200 pb-2 mb-6">
-            Relazione Clinica Dermatologica
+            REFERTO CLINICO
           </h2>
 
           {/* Corpo del Referto */}
