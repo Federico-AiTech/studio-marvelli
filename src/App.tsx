@@ -452,6 +452,9 @@ export default function App() {
   // Account: Modifica Email e Password in Impostazioni
   const [showEmailDropdown, setShowEmailDropdown] = useState<boolean>(false);
   const [showPasswordDropdown, setShowPasswordDropdown] = useState<boolean>(false);
+  const [showSignatureDropdown, setShowSignatureDropdown] = useState<boolean>(false);
+  const [showBackupDropdown, setShowBackupDropdown] = useState<boolean>(false);
+  const [showPinDropdown, setShowPinDropdown] = useState<boolean>(false);
   const [newAccountEmail, setNewAccountEmail] = useState<string>('');
   const [emailConfirmPassword, setEmailConfirmPassword] = useState<string>('');
   const [emailChangeLoading, setEmailChangeLoading] = useState<boolean>(false);
@@ -3293,72 +3296,87 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
               {isMedico && (
                 <>
                   {/* Seconda Sezione: Firma Autografa */}
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5">
-                    <div className="flex items-center gap-2.5 mb-4">
-                      <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
-                        <PenTool className="w-4 h-4" />
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowSignatureDropdown((prev) => !prev)}
+                      className="w-full p-4 sm:p-5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/60 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
+                          <PenTool className="w-4 h-4" />
+                        </div>
+                        <h4 className="text-sm font-bold text-[#1D2C43]">
+                          Firma Autografa
+                        </h4>
                       </div>
-                      <h4 className="text-sm font-bold text-[#1D2C43]">
-                        Firma Autografa
-                      </h4>
-                    </div>
+                      <ChevronDown className={`w-4 h-4 text-slate-500 transition-transform ${showSignatureDropdown ? 'rotate-180' : ''}`} />
+                    </button>
 
-                    {/* Riquadro Anteprima Firma Salvata */}
-                    <div className="bg-white border border-slate-300 rounded-lg p-4 min-h-28 flex flex-col items-center justify-center text-center">
-                      {doctorSignature ? (
-                        <>
-                          <img
-                            src={doctorSignature.dataUrl}
-                            alt="Anteprima firma autografa"
-                            className="max-h-20 max-w-full object-contain mix-blend-multiply"
-                          />
-                          <span className="text-[11px] text-slate-500 mt-2 truncate max-w-full">
-                            {doctorSignature.fileName}
-                          </span>
-                        </>
-                      ) : (
-                        <span className="text-xs text-slate-400 italic">
-                          Nessuna firma caricata (nei referti apparirà lo spazio per la firma a mano)
-                        </span>
-                      )}
-                    </div>
+                    {showSignatureDropdown && (
+                      <div className="px-4 sm:px-5 pb-4 sm:pb-5 pt-4 border-t border-slate-200/80">
+                        {/* Riquadro Anteprima Firma Salvata */}
+                        <div className="bg-white border border-slate-300 rounded-lg p-4 min-h-28 flex flex-col items-center justify-center text-center">
+                          {doctorSignature ? (
+                            <>
+                              <img
+                                src={doctorSignature.dataUrl}
+                                alt="Anteprima firma autografa"
+                                className="max-h-20 max-w-full object-contain mix-blend-multiply"
+                              />
+                              <span className="text-[11px] text-slate-500 mt-2 truncate max-w-full">
+                                {doctorSignature.fileName}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-xs text-slate-400 italic">
+                              Nessuna firma caricata (nei referti apparirà lo spazio per la firma a mano)
+                            </span>
+                          )}
+                        </div>
 
-                    {/* Controlli Caricamento / Rimozione */}
-                    <input
-                      ref={signatureInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/*"
-                      onChange={handleSignatureFileChange}
-                      className="hidden"
-                    />
-                    <div className="flex items-center flex-wrap gap-2.5 mt-4">
-                      <button
-                        type="button"
-                        onClick={() => signatureInputRef.current?.click()}
-                        className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer shadow-2xs"
-                      >
-                        <Upload className="w-3.5 h-3.5 text-[#C8AC74]" />
-                        <span>
-                          {doctorSignature ? 'Cambia Immagine Firma' : 'Carica Firma Autografa'}
-                        </span>
-                      </button>
+                        {/* Controlli Caricamento / Rimozione */}
+                        <input
+                          ref={signatureInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/*"
+                          onChange={handleSignatureFileChange}
+                          className="hidden"
+                        />
+                        <div className="flex items-center flex-wrap gap-2.5 mt-4">
+                          <button
+                            type="button"
+                            onClick={() => signatureInputRef.current?.click()}
+                            className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer shadow-2xs"
+                          >
+                            <Upload className="w-3.5 h-3.5 text-[#C8AC74]" />
+                            <span>
+                              {doctorSignature ? 'Cambia Immagine Firma' : 'Carica Firma Autografa'}
+                            </span>
+                          </button>
 
-                      {doctorSignature && (
-                        <button
-                          type="button"
-                          onClick={handleRemoveSignature}
-                          className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#7F1D2C] bg-slate-100 hover:bg-slate-200 border-2 border-[#7F1D2C] rounded-lg transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-[#7F1D2C]" />
-                          <span>Rimuovi Firma</span>
-                        </button>
-                      )}
-                    </div>
+                          {doctorSignature && (
+                            <button
+                              type="button"
+                              onClick={handleRemoveSignature}
+                              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#7F1D2C] bg-slate-100 hover:bg-slate-200 border-2 border-[#7F1D2C] rounded-lg transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-[#7F1D2C]" />
+                              <span>Rimuovi Firma</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Terza Sezione: Backup Locale (CSV) */}
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5">
-                    <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowBackupDropdown((prev) => !prev)}
+                      className="w-full p-4 sm:p-5 flex items-center justify-between gap-3 text-left hover:bg-slate-100/60 transition-colors cursor-pointer"
+                    >
                       <div className="flex items-center gap-2.5">
                         <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
                           <Database className="w-4 h-4" />
@@ -3367,85 +3385,90 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                           Backup Locale
                         </h4>
                       </div>
-                    </div>
+                      <ChevronDown className={`w-4 h-4 text-slate-500 transition-transform ${showBackupDropdown ? 'rotate-180' : ''}`} />
+                    </button>
 
-                    {/* Controlli Frequenza e Backup Immediato */}
-                    <div className="flex items-center justify-between flex-wrap gap-3 bg-white border border-slate-200 rounded-lg p-3 mb-4">
-                      <div className="flex items-center gap-2">
-                        <label htmlFor="backup-freq" className="text-xs font-bold text-slate-700">
-                          Frequenza automatica:
-                        </label>
-                        <select
-                          id="backup-freq"
-                          value={backupFrequency}
-                          onChange={(e) => handleChangeBackupFrequency(e.target.value as BackupFrequency)}
-                          className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] cursor-pointer"
-                        >
-                          <option value="7d">Ogni 7 giorni</option>
-                          <option value="30d">Ogni 30 giorni</option>
-                        </select>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleCreateManualBackup}
-                        className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer"
-                      >
-                        <Save className="w-3.5 h-3.5 text-[#C8AC74]" />
-                        <span>Esegui Backup Ora</span>
-                      </button>
-                    </div>
-
-                    {/* Lista dei Backup Salvati in Impostazioni */}
-                    {localBackups.length === 0 ? (
-                      <div className="bg-white border border-dashed border-slate-300 rounded-lg p-4 text-xs text-slate-500 text-center">
-                        Nessun backup locale ancora salvato. Clicca &quot;Esegui Backup Ora&quot; o attendi il salvataggio automatico.
-                      </div>
-                    ) : (
-                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                        {localBackups.map((bkp) => {
-                          const dt = new Date(bkp.createdAt);
-                          const formattedDt = isNaN(dt.getTime())
-                            ? bkp.createdAt
-                            : dt.toLocaleString('it-IT', {
-                                day: '2-digit',
-                                month: '2-digit',
-                                year: 'numeric',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              });
-                          return (
-                            <div
-                              key={bkp.id}
-                              className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2"
+                    {showBackupDropdown && (
+                      <div className="px-4 sm:px-5 pb-4 sm:pb-5 pt-4 border-t border-slate-200/80">
+                        {/* Controlli Frequenza e Backup Immediato */}
+                        <div className="flex items-center justify-between flex-wrap gap-3 bg-white border border-slate-200 rounded-lg p-3 mb-4">
+                          <div className="flex items-center gap-2">
+                            <label htmlFor="backup-freq" className="text-xs font-bold text-slate-700">
+                              Frequenza automatica:
+                            </label>
+                            <select
+                              id="backup-freq"
+                              value={backupFrequency}
+                              onChange={(e) => handleChangeBackupFrequency(e.target.value as BackupFrequency)}
+                              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] cursor-pointer"
                             >
-                              <span className="text-xs font-bold font-mono text-[#1D2C43]">
-                                {formattedDt}
-                              </span>
+                              <option value="7d">Ogni 7 giorni</option>
+                              <option value="30d">Ogni 30 giorni</option>
+                            </select>
+                          </div>
 
-                              <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => handleDownloadBackupCsv(bkp)}
-                                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-[#1D2C43] text-[#1D2C43] text-[11px] font-bold cursor-pointer"
-                                  title="Scarica backup in formato CSV (Excel)"
+                          <button
+                            type="button"
+                            onClick={handleCreateManualBackup}
+                            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5 text-[#C8AC74]" />
+                            <span>Esegui Backup Ora</span>
+                          </button>
+                        </div>
+
+                        {/* Lista dei Backup Salvati in Impostazioni */}
+                        {localBackups.length === 0 ? (
+                          <div className="bg-white border border-dashed border-slate-300 rounded-lg p-4 text-xs text-slate-500 text-center">
+                            Nessun backup locale ancora salvato. Clicca &quot;Esegui Backup Ora&quot; o attendi il salvataggio automatico.
+                          </div>
+                        ) : (
+                          <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                            {localBackups.map((bkp) => {
+                              const dt = new Date(bkp.createdAt);
+                              const formattedDt = isNaN(dt.getTime())
+                                ? bkp.createdAt
+                                : dt.toLocaleString('it-IT', {
+                                    day: '2-digit',
+                                    month: '2-digit',
+                                    year: 'numeric',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  });
+                              return (
+                                <div
+                                  key={bkp.id}
+                                  className="bg-white border border-slate-200 rounded-lg px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2"
                                 >
-                                  <Download className="w-3 h-3 text-[#1D2C43]" />
-                                  <span>CSV</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteLocalBackup(bkp.id)}
-                                  className="p-1.5 rounded-lg bg-white hover:bg-rose-50 text-[#7F1D2C] border border-[#7F1D2C]/50 cursor-pointer"
-                                  title="Elimina questo backup locale"
-                                  aria-label="Elimina backup locale"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
+                                  <span className="text-xs font-bold font-mono text-[#1D2C43]">
+                                    {formattedDt}
+                                  </span>
+
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadBackupCsv(bkp)}
+                                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-[#1D2C43] text-[#1D2C43] text-[11px] font-bold cursor-pointer"
+                                      title="Scarica backup in formato CSV (Excel)"
+                                    >
+                                      <Download className="w-3 h-3 text-[#1D2C43]" />
+                                      <span>CSV</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteLocalBackup(bkp.id)}
+                                      className="p-1.5 rounded-lg bg-white hover:bg-rose-50 text-[#7F1D2C] border border-[#7F1D2C]/50 cursor-pointer"
+                                      title="Elimina questo backup locale"
+                                      aria-label="Elimina backup locale"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3453,8 +3476,12 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
               )}
 
               {/* Quarta Sezione: Blocco Schermo (30 min inattività) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:p-5 space-y-3.5">
-                <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowPinDropdown((prev) => !prev)}
+                  className="w-full p-4 sm:p-5 flex items-center justify-between flex-wrap gap-2 text-left hover:bg-slate-100/60 transition-colors cursor-pointer"
+                >
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center">
                       <Lock className="w-4 h-4" />
@@ -3465,140 +3492,147 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                       </h4>
                     </div>
                   </div>
-                  <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
-                    Attivo (30 min)
-                  </span>
-                </div>
-
-                {isChangingPin ? (
-                  <form
-                    onSubmit={handleSavePinSetting}
-                    className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5"
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                      <input
-                        type="password"
-                        autoComplete="current-password"
-                        value={pinChangePassword}
-                        onChange={(e) => {
-                          setPinChangePassword(e.target.value);
-                          if (pinChangeError) setPinChangeError(null);
-                        }}
-                        placeholder="Inserisci psw"
-                        className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                      />
-                      <input
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={newPinSettingInput}
-                        onChange={(e) => {
-                          setNewPinSettingInput(e.target.value.replace(/\D/g, ''));
-                          if (pinChangeError) setPinChangeError(null);
-                        }}
-                        placeholder="Nuovo PIN (4–6 cifre)"
-                        className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={pinChangeLoading}
-                        className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] disabled:opacity-60 rounded-lg cursor-pointer shrink-0"
-                      >
-                        {pinChangeLoading ? 'Verifica...' : 'Salva PIN'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={resetPinChangeState}
-                        className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
-                      >
-                        Annulla
-                      </button>
-                    </div>
-                    {pinChangeError && (
-                      <p className="text-xs text-[#7F1D2C] font-medium">{pinChangeError}</p>
-                    )}
-                  </form>
-                ) : (
-                  <div className="flex items-center flex-wrap gap-2 bg-white border border-slate-200 rounded-lg p-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (showRevealPinForm || revealedPin) {
-                          resetPinRevealState();
-                        } else {
-                          resetPinChangeState();
-                          setPinRevealError(null);
-                          setShowRevealPinForm(true);
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-white hover:bg-slate-50 border border-slate-300 rounded-lg cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5 text-[#9C8050]" />
-                      <span>{revealedPin ? 'Nascondi PIN' : 'Mostra PIN'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        resetPinRevealState();
-                        setPinChangeError(null);
-                        setIsChangingPin(true);
-                      }}
-                      className="px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border border-[#AE9260] rounded-lg cursor-pointer"
-                    >
-                      Cambia PIN
-                    </button>
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                      Attivo (30 min)
+                    </span>
+                    <ChevronDown className={`w-4 h-4 text-slate-500 transition-transform ${showPinDropdown ? 'rotate-180' : ''}`} />
                   </div>
-                )}
+                </button>
 
-                {showRevealPinForm && !isChangingPin && (
-                  <div className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5">
-                    {revealedPin ? (
-                      <div className="flex items-center justify-between flex-wrap gap-2 bg-[#F6F1E7] border border-[#DFD0B2] rounded-lg px-3 py-2 text-xs">
-                        <span className="text-[#1D2C43]">
-                          PIN attuale:{' '}
-                          <strong className="font-mono text-sm tracking-widest text-[#1D2C43]">
-                            {revealedPin}
-                          </strong>
-                        </span>
+                {showPinDropdown && (
+                  <div className="px-4 sm:px-5 pb-4 sm:pb-5 pt-4 border-t border-slate-200/80 space-y-3.5">
+                    {isChangingPin ? (
+                      <form
+                        onSubmit={handleSavePinSetting}
+                        className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <input
+                            type="password"
+                            autoComplete="current-password"
+                            value={pinChangePassword}
+                            onChange={(e) => {
+                              setPinChangePassword(e.target.value);
+                              if (pinChangeError) setPinChangeError(null);
+                            }}
+                            placeholder="Inserisci psw"
+                            className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={newPinSettingInput}
+                            onChange={(e) => {
+                              setNewPinSettingInput(e.target.value.replace(/\D/g, ''));
+                              if (pinChangeError) setPinChangeError(null);
+                            }}
+                            placeholder="Nuovo PIN (4–6 cifre)"
+                            className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={pinChangeLoading}
+                            className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] disabled:opacity-60 rounded-lg cursor-pointer shrink-0"
+                          >
+                            {pinChangeLoading ? 'Verifica...' : 'Salva PIN'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={resetPinChangeState}
+                            className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
+                          >
+                            Annulla
+                          </button>
+                        </div>
+                        {pinChangeError && (
+                          <p className="text-xs text-[#7F1D2C] font-medium">{pinChangeError}</p>
+                        )}
+                      </form>
+                    ) : (
+                      <div className="flex items-center flex-wrap gap-2 bg-white border border-slate-200 rounded-lg p-3">
                         <button
                           type="button"
-                          onClick={resetPinRevealState}
-                          className="text-xs font-semibold text-[#1D2C43] underline cursor-pointer"
+                          onClick={() => {
+                            if (showRevealPinForm || revealedPin) {
+                              resetPinRevealState();
+                            } else {
+                              resetPinChangeState();
+                              setPinRevealError(null);
+                              setShowRevealPinForm(true);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-white hover:bg-slate-50 border border-slate-300 rounded-lg cursor-pointer"
                         >
-                          Nascondi
+                          <Eye className="w-3.5 h-3.5 text-[#9C8050]" />
+                          <span>{revealedPin ? 'Nascondi PIN' : 'Mostra PIN'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resetPinRevealState();
+                            setPinChangeError(null);
+                            setIsChangingPin(true);
+                          }}
+                          className="px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border border-[#AE9260] rounded-lg cursor-pointer"
+                        >
+                          Cambia PIN
                         </button>
                       </div>
-                    ) : (
-                      <form onSubmit={handleRevealPin} className="flex flex-col sm:flex-row sm:items-center gap-2">
-                        <input
-                          type="password"
-                          autoComplete="current-password"
-                          value={pinRevealPassword}
-                          onChange={(e) => {
-                            setPinRevealPassword(e.target.value);
-                            if (pinRevealError) setPinRevealError(null);
-                          }}
-                          placeholder="Inserisci psw"
-                          className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
-                        />
-                        <button
-                          type="submit"
-                          disabled={pinRevealLoading}
-                          className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] disabled:opacity-60 rounded-lg cursor-pointer shrink-0"
-                        >
-                          {pinRevealLoading ? 'Verifica...' : 'Conferma'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={resetPinRevealState}
-                          className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
-                        >
-                          Annulla
-                        </button>
-                      </form>
                     )}
-                    {pinRevealError && (
-                      <p className="text-xs text-[#7F1D2C] font-medium">{pinRevealError}</p>
+
+                    {showRevealPinForm && !isChangingPin && (
+                      <div className="bg-white border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+                        {revealedPin ? (
+                          <div className="flex items-center justify-between flex-wrap gap-2 bg-[#F6F1E7] border border-[#DFD0B2] rounded-lg px-3 py-2 text-xs">
+                            <span className="text-[#1D2C43]">
+                              PIN attuale:{' '}
+                              <strong className="font-mono text-sm tracking-widest text-[#1D2C43]">
+                                {revealedPin}
+                              </strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={resetPinRevealState}
+                              className="text-xs font-semibold text-[#1D2C43] underline cursor-pointer"
+                            >
+                              Nascondi
+                            </button>
+                          </div>
+                        ) : (
+                          <form onSubmit={handleRevealPin} className="flex flex-col sm:flex-row sm:items-center gap-2">
+                            <input
+                              type="password"
+                              autoComplete="current-password"
+                              value={pinRevealPassword}
+                              onChange={(e) => {
+                                setPinRevealPassword(e.target.value);
+                                if (pinRevealError) setPinRevealError(null);
+                              }}
+                              placeholder="Inserisci psw"
+                              className="flex-1 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                            />
+                            <button
+                              type="submit"
+                              disabled={pinRevealLoading}
+                              className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] disabled:opacity-60 rounded-lg cursor-pointer shrink-0"
+                            >
+                              {pinRevealLoading ? 'Verifica...' : 'Conferma'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={resetPinRevealState}
+                              className="px-3 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
+                            >
+                              Annulla
+                            </button>
+                          </form>
+                        )}
+                        {pinRevealError && (
+                          <p className="text-xs text-[#7F1D2C] font-medium">{pinRevealError}</p>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
