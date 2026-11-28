@@ -271,6 +271,61 @@ const toItalianSlashDate = (val?: string): string => {
   return val;
 };
 
+// Converte eventuale formato italiano GG/MM/AAAA in formato ISO YYYY-MM-DD
+const toIsoDateString = (val?: string): string => {
+  const todayIso = new Date().toISOString().split('T')[0];
+  if (!val) return todayIso;
+  const trimmed = val.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(trimmed)) {
+    const [d, m, y] = trimmed.split('/');
+    const parsed = new Date(parseInt(y, 10), parseInt(m, 10) - 1, parseInt(d, 10));
+    if (
+      !isNaN(parsed.getTime()) &&
+      parsed.getFullYear() === parseInt(y, 10) &&
+      parsed.getMonth() === parseInt(m, 10) - 1 &&
+      parsed.getDate() === parseInt(d, 10)
+    ) {
+  return `${y}-${m}-${d}`;
+    }
+  }
+  return todayIso;
+};
+
+const mapSupabasePatientRow = (
+  row: Record<string, unknown>,
+  extraMeta?: PatientExtraMeta
+): Patient => {
+  const firstName = typeof row.first_name === 'string' ? row.first_name : '';
+  const lastName = typeof row.last_name === 'string' ? row.last_name : '';
+  const fallbackFull = typeof row.full_name === 'string' ? row.full_name : '';
+  const fullName = joinFullName(firstName, lastName) || fallbackFull.trim();
+  const rawTax =
+    typeof row.tax_code === 'string'
+      ? row.tax_code
+      : typeof row.fiscal_code === 'string'
+        ? row.fiscal_code
+        : '';
+  const birthRaw =
+    typeof row.birth_date === 'string' && row.birth_date
+      ? row.birth_date
+      : extraMeta?.birthDate || '';
+  const notesRaw =
+    typeof row.notes === 'string' && row.notes
+      ? row.notes
+      : extraMeta?.notes || '';
+  return {
+    id: String(row.id || ''),
+    fullName,
+    fiscalCode: rawTax.toUpperCase(),
+    birthDate: toItalianSlashDate(birthRaw),
+    phone: typeof row.phone === 'string' ? row.phone : '',
+    notes: notesRaw,
+  };
+};
+
 // Formatta data visita per i nodi compatti della timeline visiva
 const formatTimelineDateParts = (val?: string): { day: string; monthYear: string; slash: string } => {
   if (!val) return { day: '--', monthYear: 'Data n.d.', slash: '--/--/----' };
@@ -326,10 +381,10 @@ export default function App() {
   const [patientPhone, setPatientPhone] = useState<string>('');
   const [patientClinicalNotes, setPatientClinicalNotes] = useState<string>('');
 
-  // Data Visita (default: oggi nel formato AAAA-MM-GG)
+  // Data Visita (default: oggi nel formato europeo GG/MM/AAAA)
   const [visitDate, setVisitDate] = useState<string>(() => {
-    const today = new Date();
-    return today.toISOString().split('T')[0];
+    const todayIso = new Date().toISOString().split('T')[0];
+    return toItalianSlashDate(todayIso);
   });
 
   // Contenuto del Referto e ID referto salvato attivo (vuoto di default)
@@ -827,26 +882,19 @@ export default function App() {
       try {
         const { data: patientRows, error: patientsErr } = await supabase
           .from('patients')
-          .select('id, first_name, last_name, tax_code, phone, email, created_at');
+          .select('*');
 
         if (!isCancelled) {
           if (patientsErr) {
             setPatientDocs([]);
             if (isMedico || userRole === 'assistente') {
-              showNotification('Errore durante il caricamento dei pazienti da Supabase');
+              showNotification(`Errore caricamento pazienti: ${patientsErr.message}`, 6000);
             }
           } else {
             const metaMap = loadAllPatientMeta();
-            const mapped: Patient[] = ((patientRows || []) as SupabasePatientRow[]).map((row) => {
-              const extra = metaMap[row.id] || {};
-              return {
-                id: row.id,
-                fullName: joinFullName(row.first_name, row.last_name),
-                fiscalCode: (row.tax_code || '').toUpperCase(),
-                birthDate: toItalianSlashDate(extra.birthDate),
-                phone: row.phone || '',
-                notes: extra.notes || '',
-              };
+            const mapped: Patient[] = ((patientRows || []) as Record<string, unknown>[]).map((row) => {
+              const rowId = String(row.id || '');
+              return mapSupabasePatientRow(row, metaMap[rowId]);
             });
             mapped.sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'));
             setPatientDocs(mapped);
@@ -860,7 +908,7 @@ export default function App() {
 
         const { data: reportRows, error: reportsErr } = await supabase
           .from('reports')
-          .select('id, patient_id, content, template_used, created_at')
+          .select('*')
           .order('created_at', { ascending: true });
 
         if (!isCancelled) {
@@ -993,11 +1041,40 @@ export default function App() {
     };
   }, []);
 
-  const showNotification = (msg: string) => {
+  const showNotification = (msg: string, durationMs = 3500) => {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage((current) => (current === msg ? null : current));
-    }, 3500);
+    }, durationMs);
+  };
+
+  const formatSupabaseWriteError = (
+    err: { code?: string; message?: string; details?: string } | null | undefined,
+    fallbackMsg: string
+  ): string => {
+    const code = err?.code || '';
+    const message = err?.message || '';
+    const lower = message.toLowerCase();
+
+    if (code === '42501' || lower.includes('row-level security') || lower.includes('permission denied')) {
+      if (userRole === 'segreteria') {
+        return 'Il profilo Segreteria non ha i permessi per modificare o salvare i pazienti (consentito solo a Medico e Assistente).';
+      }
+      if (lower.includes('permission denied')) {
+        return `Permesso negato dal database (${message}). Verifica i privilegi GRANT su public.patients per authenticated.`;
+      }
+      return `Operazione bloccata dalle regole RLS (${message}). Verifica il ruolo del profilo su Supabase.`;
+    }
+    if (code === '23505') {
+      return 'Esiste già un record con gli stessi dati univoci (es. Codice Fiscale duplicato).';
+    }
+    if (code === '23502') {
+      return `Campo obbligatorio mancante nel database: ${message}`;
+    }
+    if (code === 'PGRST204' || code === '42703') {
+      return `Colonna non trovata o non aggiornata nella schema cache: ${message}`;
+    }
+    return message ? `${fallbackMsg}: ${message}` : fallbackMsg;
   };
 
   // --- GESTIONE FIRMA AUTOGRAFA IN IMPOSTAZIONI (solo Medico) ---
@@ -1149,6 +1226,17 @@ export default function App() {
     setPatientBirthDate(formatted);
   };
 
+  const handleVisitDateInput = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 8);
+    let formatted = digits;
+    if (digits.length > 4) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+    } else if (digits.length > 2) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    }
+    setVisitDate(formatted);
+  };
+
   const handleNewPatient = () => {
     setSelectedPatientId('');
     setActiveReportId('');
@@ -1188,29 +1276,28 @@ export default function App() {
           phone: safePhone || null,
         })
         .eq('id', selectedPatientId)
-        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .select('*')
         .single();
 
       if (error || !data) {
-        showNotification('Operazione non consentita per il profilo corrente o errore di salvataggio');
+        console.warn('Supabase patient update error:', error?.code, error?.message);
+        showNotification(
+          formatSupabaseWriteError(error, 'Errore durante l’aggiornamento del paziente'),
+          6500
+        );
         return;
       }
 
-      savePatientMeta(data.id, safeBirth, trimmedNotes);
+      const row = data as Record<string, unknown>;
+      const savedId = String(row.id || selectedPatientId);
+      savePatientMeta(savedId, safeBirth, trimmedNotes);
+      const updatedPatient = mapSupabasePatientRow(row, {
+        birthDate: safeBirth,
+        notes: trimmedNotes,
+      });
       setPatientDocs((prev) =>
         prev
-          .map((p) =>
-            p.id === data.id
-              ? {
-                  id: data.id,
-                  fullName: joinFullName(data.first_name, data.last_name),
-                  fiscalCode: (data.tax_code || '').toUpperCase(),
-                  birthDate: toItalianSlashDate(safeBirth),
-                  phone: data.phone || '',
-                  notes: trimmedNotes,
-                }
-              : p
-          )
+          .map((p) => (p.id === savedId ? updatedPatient : p))
           .sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
       );
       showNotification(`Dati di "${trimmedName}" aggiornati in rubrica`);
@@ -1223,27 +1310,29 @@ export default function App() {
           tax_code: safeFiscal || null,
           phone: safePhone || null,
         })
-        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .select('*')
         .single();
 
       if (error || !data) {
-        showNotification('Operazione non consentita per il profilo corrente o errore di salvataggio');
+        console.warn('Supabase patient insert error:', error?.code, error?.message);
+        showNotification(
+          formatSupabaseWriteError(error, 'Errore durante il salvataggio del paziente'),
+          6500
+        );
         return;
       }
 
-      savePatientMeta(data.id, safeBirth, trimmedNotes);
-      const createdPatient: Patient = {
-        id: data.id,
-        fullName: joinFullName(data.first_name, data.last_name),
-        fiscalCode: (data.tax_code || '').toUpperCase(),
-        birthDate: toItalianSlashDate(safeBirth),
-        phone: data.phone || '',
+      const row = data as Record<string, unknown>;
+      const savedId = String(row.id || '');
+      savePatientMeta(savedId, safeBirth, trimmedNotes);
+      const createdPatient = mapSupabasePatientRow(row, {
+        birthDate: safeBirth,
         notes: trimmedNotes,
-      };
+      });
       setPatientDocs((prev) =>
         [...prev, createdPatient].sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
       );
-      setSelectedPatientId(data.id);
+      setSelectedPatientId(savedId);
       showNotification(`"${trimmedName}" salvato con successo nella rubrica`);
     }
   };
@@ -1267,9 +1356,7 @@ export default function App() {
     const safeBirth = patientBirthDate.slice(0, 10);
     const safePhone = patientPhone.trim().slice(0, 30);
     const trimmedNotes = patientClinicalNotes.trim().slice(0, 2000);
-    const safeVisitDate = /^\d{4}-\d{2}-\d{2}$/.test(visitDate)
-      ? visitDate
-      : new Date().toISOString().split('T')[0];
+    const safeVisitDate = toIsoDateString(visitDate);
     const safeText = reportText.slice(0, 20000);
     const { first_name, last_name } = splitFullName(trimmedName);
     const templateMetaJson = JSON.stringify({
@@ -1289,28 +1376,27 @@ export default function App() {
           phone: safePhone || null,
         })
         .eq('id', targetPatientId)
-        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .select('*')
         .single();
 
       if (updErr || !updatedPatient) {
-        showNotification('Errore durante l’aggiornamento del paziente su Supabase');
+        console.warn('Supabase report patient update error:', updErr?.code, updErr?.message);
+        showNotification(
+          formatSupabaseWriteError(updErr, 'Errore durante l’aggiornamento del paziente'),
+          6500
+        );
         return;
       }
-      savePatientMeta(updatedPatient.id, safeBirth, trimmedNotes);
+      const row = updatedPatient as Record<string, unknown>;
+      const savedId = String(row.id || targetPatientId);
+      savePatientMeta(savedId, safeBirth, trimmedNotes);
+      const mappedUpdated = mapSupabasePatientRow(row, {
+        birthDate: safeBirth,
+        notes: trimmedNotes,
+      });
       setPatientDocs((prev) =>
         prev
-          .map((p) =>
-            p.id === updatedPatient.id
-              ? {
-                  id: updatedPatient.id,
-                  fullName: joinFullName(updatedPatient.first_name, updatedPatient.last_name),
-                  fiscalCode: (updatedPatient.tax_code || '').toUpperCase(),
-                  birthDate: toItalianSlashDate(safeBirth),
-                  phone: updatedPatient.phone || '',
-                  notes: trimmedNotes,
-                }
-              : p
-          )
+          .map((p) => (p.id === savedId ? mappedUpdated : p))
           .sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
       );
     } else {
@@ -1322,23 +1408,24 @@ export default function App() {
           tax_code: safeFiscal || null,
           phone: safePhone || null,
         })
-        .select('id, first_name, last_name, tax_code, phone, email, created_at')
+        .select('*')
         .single();
 
       if (insErr || !insertedPatient) {
-        showNotification('Errore durante la creazione del paziente su Supabase');
+        console.warn('Supabase report patient insert error:', insErr?.code, insErr?.message);
+        showNotification(
+          formatSupabaseWriteError(insErr, 'Errore durante la creazione del paziente'),
+          6500
+        );
         return;
       }
-      targetPatientId = insertedPatient.id;
+      const row = insertedPatient as Record<string, unknown>;
+      targetPatientId = String(row.id || '');
       savePatientMeta(targetPatientId, safeBirth, trimmedNotes);
-      const createdPatient: Patient = {
-        id: insertedPatient.id,
-        fullName: joinFullName(insertedPatient.first_name, insertedPatient.last_name),
-        fiscalCode: (insertedPatient.tax_code || '').toUpperCase(),
-        birthDate: toItalianSlashDate(safeBirth),
-        phone: insertedPatient.phone || '',
+      const createdPatient = mapSupabasePatientRow(row, {
+        birthDate: safeBirth,
         notes: trimmedNotes,
-      };
+      });
       setPatientDocs((prev) =>
         [...prev, createdPatient].sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
       );
@@ -1358,11 +1445,14 @@ export default function App() {
           template_used: templateMetaJson,
         })
         .eq('id', activeReportId)
-        .select('id, patient_id, content, template_used, created_at')
+        .select('*')
         .single();
 
       if (repErr || !updatedRep) {
-        showNotification('Errore durante l’aggiornamento del referto su Supabase');
+        showNotification(
+          formatSupabaseWriteError(repErr, 'Errore durante l’aggiornamento del referto'),
+          6500
+        );
         return;
       }
 
@@ -1390,11 +1480,14 @@ export default function App() {
           content: safeText,
           template_used: templateMetaJson,
         })
-        .select('id, patient_id, content, template_used, created_at')
+        .select('*')
         .single();
 
       if (repErr || !insertedRep) {
-        showNotification('Errore durante il salvataggio del referto su Supabase');
+        showNotification(
+          formatSupabaseWriteError(repErr, 'Errore durante il salvataggio del referto'),
+          6500
+        );
         return;
       }
 
@@ -1418,7 +1511,7 @@ export default function App() {
   const handleLoadSavedReport = (report: SavedReport) => {
     if (!isMedico) return;
     setReportText(report.text);
-    setVisitDate(report.visitDate);
+    setVisitDate(toItalianSlashDate(report.visitDate));
     if (report.clinicalNotes !== undefined) {
       setPatientClinicalNotes(report.clinicalNotes);
     }
@@ -1470,29 +1563,28 @@ export default function App() {
         phone: safePhone || null,
       })
       .eq('id', patientId)
-      .select('id, first_name, last_name, tax_code, phone, email, created_at')
+      .select('*')
       .single();
 
     if (error || !data) {
-      showNotification('Operazione non consentita per il profilo corrente o errore di aggiornamento');
+      console.warn('Supabase directory patient update error:', error?.code, error?.message);
+      showNotification(
+        formatSupabaseWriteError(error, 'Errore durante l’aggiornamento del paziente'),
+        6500
+      );
       return;
     }
 
-    savePatientMeta(data.id, safeBirth, trimmedNotes);
+    const row = data as Record<string, unknown>;
+    const savedId = String(row.id || patientId);
+    savePatientMeta(savedId, safeBirth, trimmedNotes);
+    const updatedDirPatient = mapSupabasePatientRow(row, {
+      birthDate: safeBirth,
+      notes: trimmedNotes,
+    });
     setPatientDocs((prev) =>
       prev
-        .map((p) =>
-          p.id === data.id
-            ? {
-                id: data.id,
-                fullName: joinFullName(data.first_name, data.last_name),
-                fiscalCode: (data.tax_code || '').toUpperCase(),
-                birthDate: toItalianSlashDate(safeBirth),
-                phone: data.phone || '',
-                notes: trimmedNotes,
-              }
-            : p
-        )
+        .map((p) => (p.id === savedId ? updatedDirPatient : p))
         .sort((a, b) => a.fullName.localeCompare(b.fullName, 'it'))
     );
 
@@ -1541,7 +1633,11 @@ export default function App() {
 
     const { error } = await supabase.from('patients').delete().eq('id', targetPatientId);
     if (error) {
-      showNotification('Operazione non consentita per il profilo corrente o errore di eliminazione');
+      console.warn('Supabase patient delete error:', error.code, error.message);
+      showNotification(
+        formatSupabaseWriteError(error, 'Errore durante l’eliminazione del paziente'),
+        6500
+      );
       return;
     }
 
@@ -1696,7 +1792,8 @@ export default function App() {
   // 2. Generazione PDF con jsPDF
   const getPdfFilename = () => {
     const sanitizedName = (patientName || 'Paziente').trim().replace(/\s+/g, '_');
-    return `Referto_Marvelli_${sanitizedName}_${visitDate}.pdf`;
+    const safeDateLabel = (visitDate || '').replace(/\//g, '-');
+    return `Referto_Marvelli_${sanitizedName}_${safeDateLabel}.pdf`;
   };
 
   const generateAndSavePDF = (): string | null => {
@@ -2450,10 +2547,10 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
               />
             </div>
 
-            {/* Data di Nascita (Formato Italiano GG/MM/AAAA) */}
+            {/* Data di Nascita */}
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">
-                Data di Nascita (GG/MM/AAAA)
+                Data di Nascita
               </label>
               <input
                 type="text"
@@ -2473,10 +2570,13 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 <span>Data Visita *</span>
               </label>
               <input
-                type="date"
+                type="text"
+                inputMode="numeric"
                 value={visitDate}
-                onChange={(e) => setVisitDate(e.target.value)}
-                className="w-full bg-[#F6F1E7]/70 border border-[#DFD0B2] rounded-lg px-3.5 py-2.5 text-sm font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                onChange={(e) => handleVisitDateInput(e.target.value)}
+                placeholder="GG/MM/AAAA"
+                maxLength={10}
+                className="w-full bg-[#F6F1E7]/70 border border-[#DFD0B2] rounded-lg px-3.5 py-2.5 text-sm font-mono font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
             </div>
           </div>
@@ -3746,7 +3846,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                             </div>
                             <div>
                               <label className="block font-bold text-slate-600 mb-1">
-                                Data di Nascita (GG/MM/AAAA)
+                                Data di Nascita
                               </label>
                               <input
                                 type="text"
