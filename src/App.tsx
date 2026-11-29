@@ -85,12 +85,11 @@ interface Patient {
   fullName: string;
   fiscalCode: string;
   birthDate?: string;
+  email?: string;
   phone?: string;
   notes?: string;
   savedReports?: SavedReport[];
 }
-
-type BackupFrequency = '7d' | '30d';
 
 interface LocalBackupEntry {
   id: string;
@@ -100,10 +99,7 @@ interface LocalBackupEntry {
   csvContent: string;
 }
 
-const BACKUP_INTERVAL_MS: Record<BackupFrequency, number> = {
-  '7d': 7 * 24 * 60 * 60 * 1000,
-  '30d': 30 * 24 * 60 * 60 * 1000,
-};
+const BACKUP_INTERVAL_MS = 15 * 24 * 60 * 60 * 1000; // Ogni 15 giorni
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minuti di inattività
 
@@ -126,6 +122,7 @@ const buildClinicalCsvBackup = (patientsList: Patient[]) => {
     'Nome e Cognome',
     'Codice Fiscale',
     'Data di Nascita',
+    'Email',
     'Telefono',
     'Note Cliniche Paziente',
     'ID Referto',
@@ -147,6 +144,7 @@ const buildClinicalCsvBackup = (patientsList: Patient[]) => {
           p.fullName,
           p.fiscalCode,
           p.birthDate || '',
+          p.email || '',
           p.phone || '',
           p.notes || '',
           '',
@@ -166,6 +164,7 @@ const buildClinicalCsvBackup = (patientsList: Patient[]) => {
             p.fullName,
             p.fiscalCode,
             p.birthDate || '',
+            p.email || '',
             p.phone || '',
             p.notes || '',
             r.id,
@@ -366,6 +365,7 @@ const mapSupabasePatientRow = (
     fullName,
     fiscalCode: rawTax.toUpperCase(),
     birthDate: toItalianSlashDate(birthRaw),
+    email: typeof row.email === 'string' ? row.email : '',
     phone: typeof row.phone === 'string' ? row.phone : '',
     notes: notesRaw,
   };
@@ -423,6 +423,7 @@ export default function App() {
   const [patientName, setPatientName] = useState<string>('');
   const [patientFiscalCode, setPatientFiscalCode] = useState<string>('');
   const [patientBirthDate, setPatientBirthDate] = useState<string>('');
+  const [patientEmail, setPatientEmail] = useState<string>('');
   const [patientPhone, setPatientPhone] = useState<string>('');
   const [patientClinicalNotes, setPatientClinicalNotes] = useState<string>('');
 
@@ -466,6 +467,7 @@ export default function App() {
   const [dirEditName, setDirEditName] = useState<string>('');
   const [dirEditFiscalCode, setDirEditFiscalCode] = useState<string>('');
   const [dirEditBirthDate, setDirEditBirthDate] = useState<string>('');
+  const [dirEditEmail, setDirEditEmail] = useState<string>('');
   const [dirEditPhone, setDirEditPhone] = useState<string>('');
   const [dirEditNotes, setDirEditNotes] = useState<string>('');
   const [confirmDirectoryDeleteId, setConfirmDirectoryDeleteId] = useState<string>('');
@@ -476,7 +478,6 @@ export default function App() {
 
   // Backup locale periodico dei dati clinici (CSV cifrato in ZIP protetto da password)
   const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
-  const [backupFrequency, setBackupFrequency] = useState<BackupFrequency>('7d');
   const [pendingZipBackupEntry, setPendingZipBackupEntry] = useState<LocalBackupEntry | null>(null);
   const [backupZipPassword, setBackupZipPassword] = useState<string>('');
   const [backupZipConfirmPassword, setBackupZipConfirmPassword] = useState<string>('');
@@ -731,12 +732,6 @@ export default function App() {
     const loadUserLocalState = async () => {
       try {
         if (isMedico) {
-          const savedFreq = localStorage.getItem(`marvelli_backup_freq_${uid}`);
-          if (savedFreq === '7d' || savedFreq === '30d') {
-            setBackupFrequency(savedFreq);
-          } else {
-            setBackupFrequency('7d');
-          }
           const savedList = localStorage.getItem(`marvelli_clinical_backups_${uid}`);
           if (savedList) {
             const parsed = JSON.parse(savedList);
@@ -913,8 +908,7 @@ export default function App() {
         const raw = localStorage.getItem(`marvelli_clinical_backups_${uid}`);
         const existing: LocalBackupEntry[] = raw ? JSON.parse(raw) : [];
         const latestTime = existing[0]?.createdAt ? new Date(existing[0].createdAt).getTime() : 0;
-        const intervalMs = BACKUP_INTERVAL_MS[backupFrequency];
-        if (!latestTime || Date.now() - latestTime >= intervalMs) {
+        if (!latestTime || Date.now() - latestTime >= BACKUP_INTERVAL_MS) {
           persistLocalBackupEntry(uid, patientsRef.current);
         }
       } catch {
@@ -929,7 +923,7 @@ export default function App() {
       window.clearTimeout(initialTimer);
       window.clearInterval(periodicTimer);
     };
-  }, [authReady, authUser?.id, roleReady, isMedico, patientDocs.length, backupFrequency]);
+  }, [authReady, authUser?.id, roleReady, isMedico, patientDocs.length]);
 
   // Carica pazienti e referti dalle tabelle public.patients e public.reports su Supabase
   useEffect(() => {
@@ -1266,6 +1260,7 @@ export default function App() {
       setPatientName(found.fullName);
       setPatientFiscalCode(found.fiscalCode);
       setPatientBirthDate(toItalianSlashDate(found.birthDate));
+      setPatientEmail(found.email || '');
       setPatientPhone(found.phone || '');
       setPatientClinicalNotes(found.notes || '');
       setSearchQuery('');
@@ -1304,6 +1299,7 @@ export default function App() {
     setPatientName('');
     setPatientFiscalCode('');
     setPatientBirthDate('');
+    setPatientEmail('');
     setPatientPhone('');
     setPatientClinicalNotes('');
     setSearchQuery('');
@@ -1321,6 +1317,7 @@ export default function App() {
 
     const safeFiscal = patientFiscalCode.trim().toUpperCase().slice(0, 16);
     const safeBirth = patientBirthDate.slice(0, 10);
+    const safeEmail = patientEmail.trim().slice(0, 160);
     const safePhone = patientPhone.trim().slice(0, 30);
     const trimmedNotes = patientClinicalNotes.trim().slice(0, 2000);
     const { first_name, last_name } = splitFullName(trimmedName);
@@ -1332,6 +1329,7 @@ export default function App() {
           first_name,
           last_name,
           tax_code: safeFiscal || null,
+          email: safeEmail || null,
           phone: safePhone || null,
         })
         .eq('id', selectedPatientId)
@@ -1367,6 +1365,7 @@ export default function App() {
           first_name,
           last_name,
           tax_code: safeFiscal || null,
+          email: safeEmail || null,
           phone: safePhone || null,
         })
         .select('*')
@@ -1413,6 +1412,7 @@ export default function App() {
 
     const safeFiscal = patientFiscalCode.trim().toUpperCase().slice(0, 16);
     const safeBirth = patientBirthDate.slice(0, 10);
+    const safeEmail = patientEmail.trim().slice(0, 160);
     const safePhone = patientPhone.trim().slice(0, 30);
     const trimmedNotes = patientClinicalNotes.trim().slice(0, 2000);
     const safeVisitDate = toIsoDateString(visitDate);
@@ -1432,6 +1432,7 @@ export default function App() {
           first_name,
           last_name,
           tax_code: safeFiscal || null,
+          email: safeEmail || null,
           phone: safePhone || null,
         })
         .eq('id', targetPatientId)
@@ -1465,6 +1466,7 @@ export default function App() {
           first_name,
           last_name,
           tax_code: safeFiscal || null,
+          email: safeEmail || null,
           phone: safePhone || null,
         })
         .select('*')
@@ -1583,6 +1585,7 @@ export default function App() {
     setDirEditName(patient.fullName);
     setDirEditFiscalCode(patient.fiscalCode);
     setDirEditBirthDate(toItalianSlashDate(patient.birthDate));
+    setDirEditEmail(patient.email || '');
     setDirEditPhone(patient.phone || '');
     setDirEditNotes(patient.notes || '');
     setIsEditingDirectoryPatient(true);
@@ -1609,6 +1612,7 @@ export default function App() {
 
     const safeFiscal = dirEditFiscalCode.trim().toUpperCase().slice(0, 16);
     const safeBirth = dirEditBirthDate.slice(0, 10);
+    const safeEmail = dirEditEmail.trim().slice(0, 160);
     const safePhone = dirEditPhone.trim().slice(0, 30);
     const trimmedNotes = dirEditNotes.trim().slice(0, 2000);
     const { first_name, last_name } = splitFullName(trimmedName);
@@ -1619,6 +1623,7 @@ export default function App() {
         first_name,
         last_name,
         tax_code: safeFiscal || null,
+        email: safeEmail || null,
         phone: safePhone || null,
       })
       .eq('id', patientId)
@@ -1651,6 +1656,7 @@ export default function App() {
       setPatientName(trimmedName);
       setPatientFiscalCode(safeFiscal);
       setPatientBirthDate(safeBirth);
+      setPatientEmail(safeEmail);
       setPatientPhone(safePhone);
       setPatientClinicalNotes(trimmedNotes);
     }
@@ -2180,19 +2186,6 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
     if (!authUser || !isMedico) return;
     const entry = persistLocalBackupEntry(authUser.id, patients);
     openBackupZipModal(entry);
-  };
-
-  const handleChangeBackupFrequency = (freq: BackupFrequency) => {
-    if (!isMedico) return;
-    setBackupFrequency(freq);
-    if (authUser) {
-      try {
-        localStorage.setItem(`marvelli_backup_freq_${authUser.id}`, freq);
-      } catch {
-        // ignore
-      }
-    }
-    showNotification('Frequenza backup automatico aggiornata');
   };
 
   const handleDeleteLocalBackup = (backupId: string) => {
@@ -2739,11 +2732,11 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
             )}
           </div>
 
-          {/* Campi Anagrafici (Grandi, nitidi, touch-friendly per utenti senior) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Campi Anagrafici (tutti su una riga su desktop) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.5fr_1.3fr_0.9fr_1.4fr_1fr_0.95fr] gap-2.5">
             {/* Nome e Cognome */}
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
+              <label className="block text-[11px] font-bold text-slate-700 mb-1 whitespace-nowrap">
                 Nome e Cognome *
               </label>
               <input
@@ -2751,13 +2744,13 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 value={patientName}
                 onChange={(e) => setPatientName(e.target.value)}
                 placeholder="Es: Mario Rossi"
-                className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm text-[#1D2C43] font-semibold focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs text-[#1D2C43] font-semibold focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
             </div>
 
             {/* Codice Fiscale */}
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
+              <label className="block text-[11px] font-bold text-slate-700 mb-1 whitespace-nowrap">
                 Codice Fiscale
               </label>
               <input
@@ -2766,13 +2759,13 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 onChange={(e) => setPatientFiscalCode(e.target.value.toUpperCase())}
                 placeholder="Es: RSSMRA65C15H501Z"
                 maxLength={16}
-                className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-mono text-[#1D2C43] uppercase focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-mono text-[#1D2C43] uppercase focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
             </div>
 
             {/* Data di Nascita */}
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
+              <label className="block text-[11px] font-bold text-slate-700 mb-1 whitespace-nowrap">
                 Data di Nascita
               </label>
               <input
@@ -2782,14 +2775,45 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 onChange={(e) => handleBirthDateInput(e.target.value)}
                 placeholder="GG/MM/AAAA"
                 maxLength={10}
-                className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2.5 text-sm font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+            </div>
+
+            {/* Email (facoltativo) */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1 whitespace-nowrap">
+                Email
+              </label>
+              <input
+                type="email"
+                value={patientEmail}
+                onChange={(e) => setPatientEmail(e.target.value)}
+                placeholder="esempio@email.it"
+                maxLength={160}
+                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+              />
+            </div>
+
+            {/* Telefono (facoltativo) */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1 whitespace-nowrap">
+                Telefono
+              </label>
+              <input
+                type="tel"
+                inputMode="numeric"
+                value={patientPhone}
+                onChange={(e) => setPatientPhone(e.target.value.replace(/[^\d+\s]/g, ''))}
+                placeholder="Es: 3381234567"
+                maxLength={30}
+                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
             </div>
 
             {/* Data della Visita */}
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1">
-                <Calendar className="w-3.5 h-3.5 text-[#9C8050]" />
+              <label className="flex items-center gap-1 text-[11px] font-bold text-slate-700 mb-1 whitespace-nowrap">
+                <Calendar className="w-3 h-3 text-[#9C8050] shrink-0" />
                 <span>Data Visita *</span>
               </label>
               <input
@@ -2799,7 +2823,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 onChange={(e) => handleVisitDateInput(e.target.value)}
                 placeholder="GG/MM/AAAA"
                 maxLength={10}
-                className="w-full bg-[#F6F1E7]/70 border border-[#DFD0B2] rounded-lg px-3.5 py-2.5 text-sm font-mono font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                className="w-full bg-[#F6F1E7]/70 border border-[#DFD0B2] rounded-lg px-2.5 py-2 text-xs font-mono font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
             </div>
           </div>
@@ -3477,18 +3501,12 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                         {/* Controlli Frequenza e Backup Immediato */}
                         <div className="flex items-center justify-between flex-wrap gap-3 bg-white border border-slate-200 rounded-lg p-3 mb-4">
                           <div className="flex items-center gap-2">
-                            <label htmlFor="backup-freq" className="text-xs font-bold text-slate-700">
+                            <span className="text-xs font-bold text-slate-700">
                               Frequenza automatica:
-                            </label>
-                            <select
-                              id="backup-freq"
-                              value={backupFrequency}
-                              onChange={(e) => handleChangeBackupFrequency(e.target.value as BackupFrequency)}
-                              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] cursor-pointer"
-                            >
-                              <option value="7d">Ogni 7 giorni</option>
-                              <option value="30d">Ogni 30 giorni</option>
-                            </select>
+                            </span>
+                            <span className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#1D2C43]">
+                              Ogni 15 giorni
+                            </span>
                           </div>
 
                           <button
@@ -4266,12 +4284,26 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                             </div>
                             <div>
                               <label className="block font-bold text-slate-600 mb-1">
+                                Email
+                              </label>
+                              <input
+                                type="email"
+                                value={dirEditEmail}
+                                onChange={(e) => setDirEditEmail(e.target.value)}
+                                maxLength={160}
+                                placeholder="esempio@email.it"
+                                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block font-bold text-slate-600 mb-1">
                                 Telefono
                               </label>
                               <input
-                                type="text"
+                                type="tel"
+                                inputMode="numeric"
                                 value={dirEditPhone}
-                                onChange={(e) => setDirEditPhone(e.target.value)}
+                                onChange={(e) => setDirEditPhone(e.target.value.replace(/[^\d+\s]/g, ''))}
                                 maxLength={30}
                                 placeholder="Es: 338 1234567"
                                 className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
@@ -4291,7 +4323,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                             </div>
                           </div>
                         ) : (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                             <div>
                               <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px] block">
                                 Data di Nascita
@@ -4300,6 +4332,14 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                                 {activeDirPatient.birthDate
                                   ? toItalianSlashDate(activeDirPatient.birthDate)
                                   : 'Non indicata'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px] block">
+                                Email
+                              </span>
+                              <span className="font-semibold text-[#1D2C43] break-all">
+                                {activeDirPatient.email || 'Non indicata'}
                               </span>
                             </div>
                             <div>
