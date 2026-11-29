@@ -40,6 +40,7 @@ import {
   Loader2
 } from 'lucide-react';
 import jsPDF from 'jspdf';
+import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
 
 declare const process: {
   env: {
@@ -187,8 +188,7 @@ const buildClinicalCsvBackup = (patientsList: Patient[]) => {
   };
 };
 
-const downloadTextFile = (content: string, filename: string, mimeType: string) => {
-  const blob = new Blob([content], { type: mimeType });
+const downloadBlobFile = (blob: Blob, filename: string) => {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -196,7 +196,38 @@ const downloadTextFile = (content: string, filename: string, mimeType: string) =
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+const getBackupDateStamp = (createdAt: string): string => {
+  const match = (createdAt || '').match(/^\d{4}-\d{2}-\d{2}/);
+  if (match) return match[0];
+  const parsed = new Date(createdAt);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return new Date().toISOString().slice(0, 10);
+};
+
+const getBackupItalianDateStamp = (createdAt: string): string => {
+  const iso = getBackupDateStamp(createdAt);
+  const [y, m, d] = iso.split('-');
+  return y && m && d ? `${d}-${m}-${y}` : iso;
+};
+
+const createEncryptedBackupZipBlob = async (
+  csvContent: string,
+  innerCsvFilename: string,
+  password: string
+): Promise<Blob> => {
+  const zipFileWriter = new BlobWriter('application/zip');
+  const zipWriter = new ZipWriter(zipFileWriter, {
+    password,
+    zipCrypto: true,
+    useWebWorkers: false,
+  });
+  await zipWriter.add(innerCsvFilename, new TextReader(csvContent));
+  return await zipWriter.close();
 };
 
 const PATIENT_META_STORAGE_KEY = 'marvelli_patient_meta_v1';
@@ -443,9 +474,14 @@ export default function App() {
   // Firma autografa del medico sincronizzata su Firestore
   const [doctorSignature, setDoctorSignature] = useState<DoctorSignature | null>(null);
 
-  // Backup locale periodico dei dati clinici (CSV)
+  // Backup locale periodico dei dati clinici (CSV cifrato in ZIP protetto da password)
   const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
   const [backupFrequency, setBackupFrequency] = useState<BackupFrequency>('7d');
+  const [pendingZipBackupEntry, setPendingZipBackupEntry] = useState<LocalBackupEntry | null>(null);
+  const [backupZipPassword, setBackupZipPassword] = useState<string>('');
+  const [backupZipConfirmPassword, setBackupZipConfirmPassword] = useState<string>('');
+  const [backupZipError, setBackupZipError] = useState<string | null>(null);
+  const [backupZipLoading, setBackupZipLoading] = useState<boolean>(false);
   const patientsRef = useRef<Patient[]>(patients);
   patientsRef.current = patients;
 
@@ -839,7 +875,7 @@ export default function App() {
     };
   }, [authReady, authUser?.id, pinRecord, isScreenLocked, isRecording]);
 
-  const persistLocalBackupEntry = (uid: string, list: Patient[]) => {
+  const persistLocalBackupEntry = (uid: string, list: Patient[]): LocalBackupEntry => {
     const payload = buildClinicalCsvBackup(list);
     const entry: LocalBackupEntry = {
       id: `bkp-${Date.now()}`,
@@ -863,6 +899,8 @@ export default function App() {
       }
       return next;
     });
+
+    return entry;
   };
 
   // Esecuzione automatica del backup periodico (CSV) salvato in Impostazioni (solo Medico)
@@ -2123,10 +2161,25 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
     }
   };
 
+  const openBackupZipModal = (entry: LocalBackupEntry) => {
+    setPendingZipBackupEntry(entry);
+    setBackupZipPassword('');
+    setBackupZipConfirmPassword('');
+    setBackupZipError(null);
+  };
+
+  const closeBackupZipModal = () => {
+    if (backupZipLoading) return;
+    setPendingZipBackupEntry(null);
+    setBackupZipPassword('');
+    setBackupZipConfirmPassword('');
+    setBackupZipError(null);
+  };
+
   const handleCreateManualBackup = () => {
     if (!authUser || !isMedico) return;
-    persistLocalBackupEntry(authUser.id, patients);
-    showNotification('Backup locale CSV salvato in Impostazioni');
+    const entry = persistLocalBackupEntry(authUser.id, patients);
+    openBackupZipModal(entry);
   };
 
   const handleChangeBackupFrequency = (freq: BackupFrequency) => {
@@ -2157,14 +2210,45 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
     showNotification('Backup locale rimosso');
   };
 
-  const handleDownloadBackupCsv = (entry: LocalBackupEntry) => {
-    const dateStamp = entry.createdAt.slice(0, 10);
-    downloadTextFile(
-      entry.csvContent,
-      `Backup_Studio_Marvelli_${dateStamp}.csv`,
-      'text/csv;charset=utf-8'
-    );
-    showNotification('File CSV scaricato');
+  const handleConfirmEncryptedBackupDownload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingZipBackupEntry || backupZipLoading) return;
+
+    if (backupZipPassword.length < 8) {
+      setBackupZipError('La password di protezione deve contenere almeno 8 caratteri.');
+      return;
+    }
+
+    if (backupZipPassword !== backupZipConfirmPassword) {
+      setBackupZipError('Le due password inserite non corrispondono.');
+      return;
+    }
+
+    setBackupZipLoading(true);
+    setBackupZipError(null);
+
+    try {
+      const isoDateStamp = getBackupDateStamp(pendingZipBackupEntry.createdAt);
+      const italianDateStamp = getBackupItalianDateStamp(pendingZipBackupEntry.createdAt);
+      const innerCsvName = `backup_studio_marvelli_${isoDateStamp}.csv`;
+      const zipFilename = `${italianDateStamp}_backup_pazienti.zip`;
+      const zipBlob = await createEncryptedBackupZipBlob(
+        pendingZipBackupEntry.csvContent,
+        innerCsvName,
+        backupZipPassword
+      );
+      downloadBlobFile(zipBlob, zipFilename);
+
+      setPendingZipBackupEntry(null);
+      setBackupZipPassword('');
+      setBackupZipConfirmPassword('');
+      setBackupZipError(null);
+      showNotification(`Archivio protetto "${zipFilename}" scaricato`);
+    } catch {
+      setBackupZipError('Errore durante la cifratura dell’archivio ZIP. Riprova.');
+    } finally {
+      setBackupZipLoading(false);
+    }
   };
 
   // --- ACCOUNT: CAMBIO EMAIL E PASSWORD ---
@@ -3447,12 +3531,12 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                                   <div className="flex items-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() => handleDownloadBackupCsv(bkp)}
+                                      onClick={() => openBackupZipModal(bkp)}
                                       className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-[#1D2C43] text-[#1D2C43] text-[11px] font-bold cursor-pointer"
-                                      title="Scarica backup in formato CSV (Excel)"
+                                      title="Scarica backup in formato ZIP cifrato e protetto da password"
                                     >
                                       <Download className="w-3 h-3 text-[#1D2C43]" />
-                                      <span>CSV</span>
+                                      <span>ZIP Protetto</span>
                                     </button>
                                     <button
                                       type="button"
@@ -3638,6 +3722,120 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 )}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 4B-BIS. MODALE PASSWORD PER BACKUP ZIP CIFRATO (Solo Medico)   */}
+      {/* ============================================================== */}
+      {isMedico && pendingZipBackupEntry && (
+        <div className="no-print fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            <div className="px-5 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Lock className="w-4 h-4 text-[#C8AC74]" />
+                <h3 className="text-sm font-bold font-serif-clinical">
+                  Proteggi Backup (.zip)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={closeBackupZipModal}
+                disabled={backupZipLoading}
+                className="px-3 py-1 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                Chiudi
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmEncryptedBackupDownload} className="p-5 space-y-4">
+              <div className="bg-[#F6F1E7] border border-[#DFD0B2] rounded-lg px-3.5 py-2.5 text-xs text-[#1D2C43] leading-relaxed">
+                Il file{' '}
+                <span className="font-mono font-semibold">
+                  backup_studio_marvelli_{getBackupDateStamp(pendingZipBackupEntry.createdAt)}.csv
+                </span>{' '}
+                verrà cifrato dentro l&apos;archivio{' '}
+                <span className="font-mono font-semibold">
+                  {getBackupItalianDateStamp(pendingZipBackupEntry.createdAt)}_backup_pazienti.zip
+                </span>{' '}
+                protetto da password. La password non viene salvata in alcun modo.
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="backup-zip-password"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    Password di protezione (minimo 8 caratteri) *
+                  </label>
+                  <input
+                    id="backup-zip-password"
+                    type="password"
+                    autoComplete="new-password"
+                    autoFocus
+                    required
+                    minLength={8}
+                    value={backupZipPassword}
+                    onChange={(e) => {
+                      setBackupZipPassword(e.target.value);
+                      if (backupZipError) setBackupZipError(null);
+                    }}
+                    placeholder="Almeno 8 caratteri"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="backup-zip-confirm-password"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    Conferma password *
+                  </label>
+                  <input
+                    id="backup-zip-confirm-password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={backupZipConfirmPassword}
+                    onChange={(e) => {
+                      setBackupZipConfirmPassword(e.target.value);
+                      if (backupZipError) setBackupZipError(null);
+                    }}
+                    placeholder="Ripeti la password"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                  />
+                </div>
+              </div>
+
+              {backupZipError && (
+                <p className="text-xs rounded-lg px-3 py-2 border bg-rose-50 border-rose-200 text-[#7F1D2C] font-medium">
+                  {backupZipError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={closeBackupZipModal}
+                  disabled={backupZipLoading}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  Annulla
+                </button>
+                <button
+                  type="submit"
+                  disabled={backupZipLoading}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#C8AC74]" />
+                  <span>{backupZipLoading ? 'Cifratura in corso...' : 'Scarica ZIP Protetto'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
