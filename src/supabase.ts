@@ -27,6 +27,13 @@ export interface SupabaseReportRow {
   created_at: string;
 }
 
+export interface SupabaseVademecumRow {
+  id: string;
+  condition: string;
+  therapy: string;
+  notes: string | null;
+}
+
 const rawSupabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
 const supabaseUrl = rawSupabaseUrl.trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();

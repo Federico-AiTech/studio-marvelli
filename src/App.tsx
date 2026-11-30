@@ -39,7 +39,10 @@ import {
   Sparkles,
   Loader2,
   List,
-  Plus
+  Plus,
+  BookOpen,
+  Copy,
+  ArrowLeft
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
@@ -55,6 +58,7 @@ import {
   UserRole,
   SupabasePatientRow,
   SupabaseReportRow,
+  SupabaseVademecumRow,
   splitFullName,
   joinFullName,
 } from './supabase';
@@ -570,6 +574,22 @@ export default function App() {
   const [confirmAction, setConfirmAction] = useState<'delete' | 'clear' | null>(null);
   const logoDataUrlRef = useRef<string | null>(null);
 
+  // Vista attiva e Vademecum (Prontuario Terapeutico su Supabase vademecum_entries)
+  const [activeView, setActiveView] = useState<'referti' | 'vademecum'>('referti');
+  const [vademecumEntries, setVademecumEntries] = useState<SupabaseVademecumRow[]>([]);
+  const [vademecumLoading, setVademecumLoading] = useState<boolean>(false);
+  const [vademecumError, setVademecumError] = useState<string | null>(null);
+  const [vademecumSearch, setVademecumSearch] = useState<string>('');
+  const [copiedVademecumId, setCopiedVademecumId] = useState<string>('');
+  const [showVademecumModal, setShowVademecumModal] = useState<boolean>(false);
+  const [editingVademecumId, setEditingVademecumId] = useState<string>('');
+  const [vademecumConditionInput, setVademecumConditionInput] = useState<string>('');
+  const [vademecumTherapyInput, setVademecumTherapyInput] = useState<string>('');
+  const [vademecumNotesInput, setVademecumNotesInput] = useState<string>('');
+  const [vademecumSaving, setVademecumSaving] = useState<boolean>(false);
+  const [vademecumFormError, setVademecumFormError] = useState<string | null>(null);
+  const [confirmVademecumDeleteId, setConfirmVademecumDeleteId] = useState<string>('');
+
   // 1. Ascolta lo stato di autenticazione Supabase (senza chiamate DB dentro onAuthStateChange)
   useEffect(() => {
     let active = true;
@@ -591,6 +611,13 @@ export default function App() {
       setIsTemplatesMenuOpen(false);
       setPendingTemplateApply(null);
       setShowTemplatesManagerModal(false);
+      setActiveView('referti');
+      setVademecumEntries([]);
+      setVademecumError(null);
+      setVademecumSearch('');
+      setCopiedVademecumId('');
+      setShowVademecumModal(false);
+      setConfirmVademecumDeleteId('');
       setShowSettingsModal(false);
       setShowHistoryModal(false);
       setShowPatientsModal(false);
@@ -1015,14 +1042,29 @@ export default function App() {
         }
 
         if (!isMedico) {
-          if (!isCancelled) setReportsByPatient({});
+          if (!isCancelled) {
+            setReportsByPatient({});
+            setVademecumEntries([]);
+            setVademecumError(null);
+          }
           return;
         }
 
-        const { data: reportRows, error: reportsErr } = await supabase
-          .from('reports')
-          .select('*')
-          .order('created_at', { ascending: true });
+        if (!isCancelled) {
+          setVademecumLoading(true);
+          setVademecumError(null);
+        }
+
+        const [
+          { data: reportRows, error: reportsErr },
+          { data: vademecumRows, error: vademecumErr },
+        ] = await Promise.all([
+          supabase.from('reports').select('*').order('created_at', { ascending: true }),
+          supabase
+            .from('vademecum_entries')
+            .select('id, condition, therapy, notes')
+            .order('condition', { ascending: true }),
+        ]);
 
         if (!isCancelled) {
           if (reportsErr) {
@@ -1046,9 +1088,32 @@ export default function App() {
             });
             setReportsByPatient(grouped);
           }
+
+          if (vademecumErr) {
+            setVademecumEntries([]);
+            setVademecumError(
+              formatSupabaseWriteError(vademecumErr, 'Errore caricamento Vademecum')
+            );
+          } else {
+            const mappedVademecum: SupabaseVademecumRow[] = (
+              (vademecumRows || []) as SupabaseVademecumRow[]
+            )
+              .map((row) => ({
+                id: String(row.id || ''),
+                condition: String(row.condition || ''),
+                therapy: String(row.therapy || ''),
+                notes: row.notes != null ? String(row.notes) : null,
+              }))
+              .sort((a, b) => a.condition.localeCompare(b.condition, 'it'));
+            setVademecumEntries(mappedVademecum);
+            setVademecumError(null);
+          }
+          setVademecumLoading(false);
         }
       } catch {
-        // gestito senza bloccare l'interfaccia
+        if (!isCancelled) {
+          setVademecumLoading(false);
+        }
       }
     };
 
@@ -2034,6 +2099,179 @@ export default function App() {
     showNotification('Modello personalizzato eliminato');
   };
 
+  // --- VADEMECUM DERMATOLOGICO (Supabase vademecum_entries) ---
+  const filteredVademecumEntries = useMemo(() => {
+    const q = vademecumSearch.trim().toLowerCase();
+    if (!q) return vademecumEntries;
+    return vademecumEntries.filter((entry) => {
+      const condition = (entry.condition || '').toLowerCase();
+      const therapy = (entry.therapy || '').toLowerCase();
+      const notes = (entry.notes || '').toLowerCase();
+      return condition.includes(q) || therapy.includes(q) || notes.includes(q);
+    });
+  }, [vademecumEntries, vademecumSearch]);
+
+  const handleCopyVademecumTherapy = async (entry: SupabaseVademecumRow) => {
+    const textToCopy = entry.therapy || '';
+    if (!textToCopy) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(textToCopy);
+      } else {
+        const tempTextarea = document.createElement('textarea');
+        tempTextarea.value = textToCopy;
+        tempTextarea.style.position = 'fixed';
+        tempTextarea.style.opacity = '0';
+        document.body.appendChild(tempTextarea);
+        tempTextarea.focus();
+        tempTextarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(tempTextarea);
+      }
+      setCopiedVademecumId(entry.id);
+      window.setTimeout(() => {
+        setCopiedVademecumId((prev) => (prev === entry.id ? '' : prev));
+      }, 2000);
+    } catch {
+      showNotification('Impossibile copiare negli appunti su questo browser');
+    }
+  };
+
+  const handleOpenNewVademecumModal = () => {
+    setEditingVademecumId('');
+    setVademecumConditionInput('');
+    setVademecumTherapyInput('');
+    setVademecumNotesInput('');
+    setVademecumFormError(null);
+    setShowVademecumModal(true);
+  };
+
+  const handleOpenEditVademecumModal = (entry: SupabaseVademecumRow) => {
+    setEditingVademecumId(entry.id);
+    setVademecumConditionInput(entry.condition || '');
+    setVademecumTherapyInput(entry.therapy || '');
+    setVademecumNotesInput(entry.notes || '');
+    setVademecumFormError(null);
+    setShowVademecumModal(true);
+  };
+
+  const handleSaveVademecumEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authUser || !isMedico || vademecumSaving) return;
+
+    const condition = vademecumConditionInput.trim().slice(0, 200);
+    const therapy = vademecumTherapyInput.trim().slice(0, 5000);
+    const notes = vademecumNotesInput.trim().slice(0, 2000);
+
+    if (!condition) {
+      setVademecumFormError('Inserisci la patologia o casistica.');
+      return;
+    }
+    if (!therapy) {
+      setVademecumFormError('Inserisci la terapia o i farmaci.');
+      return;
+    }
+
+    setVademecumSaving(true);
+    setVademecumFormError(null);
+
+    try {
+      if (editingVademecumId) {
+        const { data, error } = await supabase
+          .from('vademecum_entries')
+          .update({
+            condition,
+            therapy,
+            notes: notes || null,
+          })
+          .eq('id', editingVademecumId)
+          .select('id, condition, therapy, notes')
+          .single();
+
+        if (error || !data) {
+          setVademecumFormError(
+            formatSupabaseWriteError(error, 'Errore durante l’aggiornamento della scheda')
+          );
+          return;
+        }
+
+        const updated: SupabaseVademecumRow = {
+          id: String(data.id || editingVademecumId),
+          condition: String(data.condition || condition),
+          therapy: String(data.therapy || therapy),
+          notes: data.notes != null ? String(data.notes) : null,
+        };
+        setVademecumEntries((prev) =>
+          prev
+            .map((item) => (item.id === updated.id ? updated : item))
+            .sort((a, b) => a.condition.localeCompare(b.condition, 'it'))
+        );
+        showNotification(`Scheda "${updated.condition}" aggiornata`);
+      } else {
+        const { data, error } = await supabase
+          .from('vademecum_entries')
+          .insert({
+            condition,
+            therapy,
+            notes: notes || null,
+          })
+          .select('id, condition, therapy, notes')
+          .single();
+
+        if (error || !data) {
+          setVademecumFormError(
+            formatSupabaseWriteError(error, 'Errore durante il salvataggio della scheda')
+          );
+          return;
+        }
+
+        const created: SupabaseVademecumRow = {
+          id: String(data.id || ''),
+          condition: String(data.condition || condition),
+          therapy: String(data.therapy || therapy),
+          notes: data.notes != null ? String(data.notes) : null,
+        };
+        setVademecumEntries((prev) =>
+          [...prev, created].sort((a, b) => a.condition.localeCompare(b.condition, 'it'))
+        );
+        showNotification(`Scheda "${created.condition}" aggiunta al Vademecum`);
+      }
+
+      setShowVademecumModal(false);
+      setEditingVademecumId('');
+      setVademecumConditionInput('');
+      setVademecumTherapyInput('');
+      setVademecumNotesInput('');
+      setVademecumFormError(null);
+    } finally {
+      setVademecumSaving(false);
+    }
+  };
+
+  const handleDeleteVademecumEntry = async (id: string) => {
+    if (!authUser || !isMedico) return;
+    if (confirmVademecumDeleteId !== id) {
+      setConfirmVademecumDeleteId(id);
+      window.setTimeout(() => {
+        setConfirmVademecumDeleteId((prev) => (prev === id ? '' : prev));
+      }, 3500);
+      return;
+    }
+
+    const { error } = await supabase.from('vademecum_entries').delete().eq('id', id);
+    if (error) {
+      showNotification(
+        formatSupabaseWriteError(error, 'Errore durante l’eliminazione della scheda'),
+        6500
+      );
+      return;
+    }
+
+    setVademecumEntries((prev) => prev.filter((item) => item.id !== id));
+    setConfirmVademecumDeleteId('');
+    showNotification('Scheda eliminata dal Vademecum');
+  };
+
   // --- DETTATURA VOCALE ---
   const toggleRecording = () => {
     setSpeechError(null);
@@ -2734,7 +2972,11 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
       <header className="no-print bg-white border-b border-slate-200 shadow-xs sticky top-0 z-30">
         <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3">
           {/* Allineato al bordo sinistro del contenuto dei contenitori sottostanti */}
-          <div className="flex items-center gap-4 pl-4">
+          <button
+            type="button"
+            onClick={() => setActiveView('referti')}
+            className="flex items-center gap-4 pl-4 text-left cursor-pointer"
+          >
             <img
               src="/assets/aistudio/Logo-Photoroom_fe59010a.png"
               alt="Logo Studio Medico Marvelli"
@@ -2743,9 +2985,9 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
             <span className="text-xl sm:text-2xl font-bold tracking-tight text-[#1D2C43] font-serif-clinical">
               Studio Marvelli Suite
             </span>
-          </div>
+          </button>
 
-          {/* Menu esteso in alto a destra: Pazienti, Impostazioni, Esci */}
+          {/* Menu esteso in alto a destra: Pazienti, Vademecum (Solo Medico), Impostazioni, Esci */}
           <nav aria-label="Menu principale" className="flex items-center flex-wrap gap-2">
             <button
               type="button"
@@ -2763,6 +3005,27 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
               <Users className="w-4 h-4 text-[#9C8050]" />
               <span>Pazienti</span>
             </button>
+
+            {isMedico && (
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveView((prev) => (prev === 'vademecum' ? 'referti' : 'vademecum'))
+                }
+                className={`flex items-center gap-2 px-3 sm:px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer border-2 ${
+                  activeView === 'vademecum'
+                    ? 'bg-[#1D2C43] text-white border-[#1D2C43]'
+                    : 'text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-[#AE9260]'
+                }`}
+              >
+                <BookOpen
+                  className={`w-4 h-4 ${
+                    activeView === 'vademecum' ? 'text-[#C8AC74]' : 'text-[#9C8050]'
+                  }`}
+                />
+                <span>Vademecum</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -2807,6 +3070,167 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
           </div>
         )}
 
+        {isMedico && activeView === 'vademecum' ? (
+          <section className="flex flex-col gap-5">
+            {/* Intestazione Vista Vademecum + Barra Ricerca Istantanea + "+ Nuova scheda" */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-4">
+              <div className="pb-3 border-b border-slate-100 flex items-center justify-between flex-wrap gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-[#F6F1E7] text-[#9C8050] flex items-center justify-center font-bold">
+                    <BookOpen className="w-4 h-4" />
+                  </div>
+                  <h2 className="text-base font-bold text-[#1D2C43] tracking-tight">
+                    Vademecum
+                  </h2>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveView('referti')}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#9C8050]" />
+                  <span>Torna ai Referti</span>
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={vademecumSearch}
+                    onChange={(e) => setVademecumSearch(e.target.value)}
+                    placeholder="Cerca per patologia, farmaco o note..."
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg pl-10 pr-9 py-2.5 text-sm text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] focus:bg-white transition-all"
+                  />
+                  {vademecumSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setVademecumSearch('')}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      aria-label="Cancella ricerca Vademecum"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleOpenNewVademecumModal}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs sm:text-sm font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer shrink-0 shadow-xs"
+                >
+                  <Plus className="w-4 h-4 text-[#C8AC74]" />
+                  <span>Nuova scheda</span>
+                </button>
+              </div>
+            </div>
+
+            {vademecumError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs text-[#7F1D2C] flex items-center gap-2 font-medium">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{vademecumError}</span>
+              </div>
+            )}
+
+            {/* Elenco Schede Vademecum */}
+            {vademecumLoading ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-[#9C8050]" />
+                <span>Caricamento schede del Vademecum...</span>
+              </div>
+            ) : filteredVademecumEntries.length === 0 ? (
+              <div className="bg-white rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
+                {vademecumEntries.length === 0
+                  ? 'Nessuna scheda presente nel Vademecum. Clicca "+ Nuova scheda" per iniziare.'
+                  : 'Nessuna scheda corrisponde ai criteri di ricerca.'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredVademecumEntries.map((entry) => {
+                  const isCopied = copiedVademecumId === entry.id;
+                  const isConfirmingDelete = confirmVademecumDeleteId === entry.id;
+                  return (
+                    <article
+                      key={entry.id}
+                      className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 shadow-xs flex flex-col justify-between gap-3.5"
+                    >
+                      <div className="space-y-2.5">
+                        <h3 className="text-base font-bold text-[#1D2C43] font-serif-clinical leading-snug">
+                          {entry.condition}
+                        </h3>
+
+                        <div className="bg-[#F8F9FA] border border-slate-200/80 rounded-lg p-3 text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap">
+                          {entry.therapy}
+                        </div>
+
+                        {entry.notes && entry.notes.trim().length > 0 && (
+                          <p className="text-xs text-slate-600 italic border-l-2 border-[#AE9260] pl-2.5 whitespace-pre-wrap leading-relaxed">
+                            {entry.notes}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyVademecumTherapy(entry)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border-2 transition-colors cursor-pointer ${
+                            isCopied
+                              ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
+                              : 'text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-[#AE9260]'
+                          }`}
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>Copiato</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-[#9C8050]" />
+                              <span>Copia terapia</span>
+                            </>
+                          )}
+                        </button>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditVademecumModal(entry)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5 text-[#9C8050]" />
+                            <span>Modifica</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteVademecumEntry(entry.id)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                              isConfirmingDelete
+                                ? 'bg-[#7F1D2C] hover:bg-[#641521] text-white border-[#7F1D2C]'
+                                : 'text-[#7F1D2C] bg-white hover:bg-rose-50 border-[#7F1D2C]/50'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>{isConfirmingDelete ? 'Conferma?' : 'Elimina'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            <p className="text-center text-xs text-slate-500 pt-2">
+              Prontuario personale ad uso interno del medico
+            </p>
+          </section>
+        ) : (
+          <>
         {/* ------------------------------------------------------------ */}
         {/* SEZIONE 1: RUBRICA PAZIENTI RAPIDA (Local Storage)            */}
         {/* ------------------------------------------------------------ */}
@@ -3246,8 +3670,136 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
             )}
           </section>
         )}
+          </>
+        )}
 
       </main>
+
+      {/* ============================================================== */}
+      {/* 3A. MODALE CREA / MODIFICA SCHEDA VADEMECUM (Solo Medico)      */}
+      {/* ============================================================== */}
+      {isMedico && showVademecumModal && (
+        <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            <div className="px-6 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <BookOpen className="w-5 h-5 text-[#C8AC74]" />
+                <h3 className="text-base font-bold font-serif-clinical">
+                  {editingVademecumId ? 'Modifica scheda Vademecum' : 'Nuova scheda Vademecum'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!vademecumSaving) setShowVademecumModal(false);
+                }}
+                disabled={vademecumSaving}
+                className="px-3 py-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                Chiudi
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveVademecumEntry} className="p-6 space-y-4">
+              <div>
+                <label
+                  htmlFor="vademecum-condition"
+                  className="block text-xs font-bold text-slate-700 mb-1"
+                >
+                  Patologia / Casistica *
+                </label>
+                <input
+                  id="vademecum-condition"
+                  type="text"
+                  required
+                  maxLength={200}
+                  value={vademecumConditionInput}
+                  onChange={(e) => {
+                    setVademecumConditionInput(e.target.value);
+                    if (vademecumFormError) setVademecumFormError(null);
+                  }}
+                  placeholder="Es: Dermatite atopica adulto"
+                  className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2 text-sm font-semibold text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="vademecum-therapy"
+                  className="block text-xs font-bold text-slate-700 mb-1"
+                >
+                  Terapia / Farmaci *
+                </label>
+                <textarea
+                  id="vademecum-therapy"
+                  required
+                  rows={4}
+                  maxLength={5000}
+                  value={vademecumTherapyInput}
+                  onChange={(e) => {
+                    setVademecumTherapyInput(e.target.value);
+                    if (vademecumFormError) setVademecumFormError(null);
+                  }}
+                  placeholder="Inserisci posologia, farmaci e durata..."
+                  className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2 text-sm text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] resize-y"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="vademecum-notes"
+                  className="block text-xs font-bold text-slate-700 mb-1"
+                >
+                  Note cliniche (facoltative)
+                </label>
+                <textarea
+                  id="vademecum-notes"
+                  rows={2}
+                  maxLength={2000}
+                  value={vademecumNotesInput}
+                  onChange={(e) => {
+                    setVademecumNotesInput(e.target.value);
+                    if (vademecumFormError) setVademecumFormError(null);
+                  }}
+                  placeholder="Controindicazioni, follow-up o accorgimenti..."
+                  className="w-full bg-white border border-slate-300 rounded-lg px-3.5 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] resize-y"
+                />
+              </div>
+
+              {vademecumFormError && (
+                <p className="text-xs rounded-lg px-3 py-2 border bg-rose-50 border-rose-200 text-[#7F1D2C] font-medium">
+                  {vademecumFormError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowVademecumModal(false)}
+                  disabled={vademecumSaving}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  Annulla
+                </button>
+                <button
+                  type="submit"
+                  disabled={vademecumSaving}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Save className="w-3.5 h-3.5 text-[#C8AC74]" />
+                  <span>
+                    {vademecumSaving
+                      ? 'Salvataggio...'
+                      : editingVademecumId
+                        ? 'Salva Modifiche'
+                        : 'Salva Scheda'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* ============================================================== */}
       {/* 3B. CONFERMA SOSTITUZIONE / ACCODAMENTO MODELLO (Solo Medico)  */}
