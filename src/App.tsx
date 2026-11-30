@@ -37,7 +37,9 @@ import {
   Download,
   Lock,
   Sparkles,
-  Loader2
+  Loader2,
+  List,
+  Plus
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
@@ -98,6 +100,30 @@ interface LocalBackupEntry {
   reportCount: number;
   csvContent: string;
 }
+
+interface ReportTemplate {
+  id: string;
+  title: string;
+  content: string;
+  isDefault?: boolean;
+}
+
+const DEFAULT_REPORT_TEMPLATES: ReportTemplate[] = [
+  {
+    id: 'default-visita-generale',
+    title: 'Visita Dermatologica Generale',
+    isDefault: true,
+    content:
+      'Anamnesi:\n\n\nEsame Obiettivo Dermatologico:\n\n\nDiagnosi / Conclusioni:\n\n\nTerapia e Consigli:\n',
+  },
+  {
+    id: 'default-controllo-nei',
+    title: 'Controllo Nei (Epiluminescenza)',
+    isDefault: true,
+    content:
+      'Fototipo / Fattori di rischio:\n\n\nEsame Dermoscopico (Epiluminescenza):\n\n\nLesioni rilevate / Mappatura:\n\n\nIndicazioni e Follow-up:\n',
+  },
+];
 
 const BACKUP_INTERVAL_MS = 15 * 24 * 60 * 60 * 1000; // Ogni 15 giorni
 
@@ -440,6 +466,17 @@ export default function App() {
   const [isRewritingReport, setIsRewritingReport] = useState<boolean>(false);
   const [rewriteError, setRewriteError] = useState<string | null>(null);
 
+  // Modelli (Template) Referto Dermatologico
+  const [customReportTemplates, setCustomReportTemplates] = useState<ReportTemplate[]>([]);
+  const [isTemplatesMenuOpen, setIsTemplatesMenuOpen] = useState<boolean>(false);
+  const templatesMenuRef = useRef<HTMLDivElement | null>(null);
+  const [pendingTemplateApply, setPendingTemplateApply] = useState<ReportTemplate | null>(null);
+  const [showTemplatesManagerModal, setShowTemplatesManagerModal] = useState<boolean>(false);
+  const [editingTemplateId, setEditingTemplateId] = useState<string>('');
+  const [templateTitleInput, setTemplateTitleInput] = useState<string>('');
+  const [templateContentInput, setTemplateContentInput] = useState<string>('');
+  const [templateFormError, setTemplateFormError] = useState<string | null>(null);
+
   // Email Segreteria (confermata dall'utente)
   const secretaryEmail = 'Federicofort90@gmail.com';
 
@@ -547,8 +584,13 @@ export default function App() {
       setPatientName('');
       setPatientFiscalCode('');
       setPatientBirthDate('');
+      setPatientEmail('');
       setPatientPhone('');
       setPatientClinicalNotes('');
+      setCustomReportTemplates([]);
+      setIsTemplatesMenuOpen(false);
+      setPendingTemplateApply(null);
+      setShowTemplatesManagerModal(false);
       setShowSettingsModal(false);
       setShowHistoryModal(false);
       setShowPatientsModal(false);
@@ -751,9 +793,27 @@ export default function App() {
           } else if (!cancelled) {
             setDoctorSignature(null);
           }
+
+          const savedTemplatesRaw = localStorage.getItem(`marvelli_report_templates_${uid}`);
+          if (savedTemplatesRaw) {
+            const parsedTemplates = JSON.parse(savedTemplatesRaw);
+            if (Array.isArray(parsedTemplates) && !cancelled) {
+              setCustomReportTemplates(
+                parsedTemplates
+                  .filter(
+                    (t): t is ReportTemplate =>
+                      Boolean(t && typeof t.id === 'string' && typeof t.title === 'string' && typeof t.content === 'string')
+                  )
+                  .map((t) => ({ id: t.id, title: t.title, content: t.content }))
+              );
+            }
+          } else if (!cancelled) {
+            setCustomReportTemplates([]);
+          }
         } else if (!cancelled) {
           setDoctorSignature(null);
           setLocalBackups([]);
+          setCustomReportTemplates([]);
         }
 
         let loadedPin: StoredPinRecord | null = null;
@@ -999,11 +1059,14 @@ export default function App() {
     };
   }, [authReady, authUser?.id, roleReady, roleError, isMedico, userRole]);
 
-  // Chiude la tendina di ricerca cliccando fuori
+  // Chiude le tendine di ricerca e modelli cliccando fuori
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (searchBoxRef.current && !searchBoxRef.current.contains(event.target as Node)) {
         setIsSearchOpen(false);
+      }
+      if (templatesMenuRef.current && !templatesMenuRef.current.contains(event.target as Node)) {
+        setIsTemplatesMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -1864,6 +1927,111 @@ export default function App() {
     } finally {
       setIsRewritingReport(false);
     }
+  };
+
+  // --- MODELLI (TEMPLATE) REFERTO DERMATOLOGICO ---
+  const allReportTemplates: ReportTemplate[] = [
+    ...DEFAULT_REPORT_TEMPLATES,
+    ...customReportTemplates,
+  ];
+
+  const persistCustomReportTemplates = (next: ReportTemplate[]) => {
+    setCustomReportTemplates(next);
+    if (authUser) {
+      try {
+        localStorage.setItem(`marvelli_report_templates_${authUser.id}`, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleSelectReportTemplate = (tpl: ReportTemplate) => {
+    setIsTemplatesMenuOpen(false);
+    if (!reportText.trim()) {
+      setReportText(tpl.content);
+      if (rewriteError) setRewriteError(null);
+      showNotification(`Modello "${tpl.title}" inserito`);
+      return;
+    }
+    setPendingTemplateApply(tpl);
+  };
+
+  const handleApplyPendingTemplate = (mode: 'replace' | 'append') => {
+    if (!pendingTemplateApply) return;
+    if (mode === 'replace') {
+      setReportText(pendingTemplateApply.content);
+      showNotification(`Modello "${pendingTemplateApply.title}" inserito`);
+    } else {
+      setReportText((prev) => `${prev.trimEnd()}\n\n${pendingTemplateApply.content}`);
+      showNotification(`Modello "${pendingTemplateApply.title}" accodato`);
+    }
+    if (rewriteError) setRewriteError(null);
+    setPendingTemplateApply(null);
+  };
+
+  const handleOpenTemplatesManager = () => {
+    setIsTemplatesMenuOpen(false);
+    setEditingTemplateId('');
+    setTemplateTitleInput('');
+    setTemplateContentInput('');
+    setTemplateFormError(null);
+    setShowTemplatesManagerModal(true);
+  };
+
+  const handleSaveCustomTemplate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isMedico) return;
+    const title = templateTitleInput.trim().slice(0, 80);
+    const content = templateContentInput.trim().slice(0, 8000);
+    if (!title) {
+      setTemplateFormError('Inserisci un titolo per il modello.');
+      return;
+    }
+    if (!content) {
+      setTemplateFormError('Inserisci il testo o lo schema del modello.');
+      return;
+    }
+
+    if (editingTemplateId) {
+      const next = customReportTemplates.map((t) =>
+        t.id === editingTemplateId ? { ...t, title, content } : t
+      );
+      persistCustomReportTemplates(next);
+      showNotification(`Modello "${title}" aggiornato`);
+    } else {
+      const next: ReportTemplate[] = [
+        ...customReportTemplates,
+        { id: `tpl-${Date.now()}`, title, content },
+      ];
+      persistCustomReportTemplates(next);
+      showNotification(`Modello "${title}" salvato`);
+    }
+
+    setEditingTemplateId('');
+    setTemplateTitleInput('');
+    setTemplateContentInput('');
+    setTemplateFormError(null);
+  };
+
+  const handleStartEditCustomTemplate = (tpl: ReportTemplate) => {
+    setEditingTemplateId(tpl.id);
+    setTemplateTitleInput(tpl.title);
+    setTemplateContentInput(tpl.content);
+    setTemplateFormError(null);
+  };
+
+  const handleDeleteCustomTemplate = (templateId: string) => {
+    if (!isMedico) return;
+    const next = customReportTemplates.filter((t) => t.id !== templateId);
+    persistCustomReportTemplates(next);
+    if (editingTemplateId === templateId) {
+      setEditingTemplateId('');
+      setTemplateTitleInput('');
+      setTemplateContentInput('');
+      setTemplateFormError(null);
+    }
+    showNotification('Modello personalizzato eliminato');
   };
 
   // --- DETTATURA VOCALE ---
@@ -2944,6 +3112,56 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 <span>{confirmAction === 'clear' ? 'Conferma Svuota?' : 'Svuota'}</span>
               </button>
 
+              {/* Selettore Modelli (Template) Referto */}
+              <div className="relative" ref={templatesMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsTemplatesMenuOpen((prev) => !prev)}
+                  className="flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-xl transition-colors cursor-pointer border text-[#1D2C43] bg-slate-50 hover:bg-slate-100 border-slate-300"
+                  title="Inserisci un modello di referto dermatologico"
+                >
+                  <List className="w-3.5 h-3.5 text-[#9C8050]" />
+                  <span>Modelli</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-500 transition-transform ${
+                      isTemplatesMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {isTemplatesMenuOpen && (
+                  <div className="absolute left-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-lg z-30 overflow-hidden divide-y divide-slate-100">
+                    <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                      {allReportTemplates.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => handleSelectReportTemplate(tpl)}
+                          className="w-full text-left px-3.5 py-2.5 hover:bg-[#F6F1E7]/70 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                        >
+                          <span className="text-xs font-semibold text-[#1D2C43] truncate">
+                            {tpl.title}
+                          </span>
+                          {!tpl.isDefault && (
+                            <span className="shrink-0 text-[10px] font-semibold text-[#9C8050] bg-[#F6F1E7] border border-[#DFD0B2] px-1.5 py-0.5 rounded">
+                              Personale
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleOpenTemplatesManager}
+                      className="w-full text-left px-3.5 py-2.5 bg-slate-50 hover:bg-[#F6F1E7] text-xs font-bold text-[#1D2C43] flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-[#9C8050]" />
+                      <span>Gestisci modelli...</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {speechError && (
                 <p className="text-xs text-rose-600 font-semibold flex items-center gap-1">
                   <AlertCircle className="w-3.5 h-3.5" />
@@ -2966,7 +3184,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
               />
             </div>
 
-            {/* Pulsante Salva Referto e Riscrivi meglio sotto il riquadro testo */}
+            {/* Barra azioni sotto il riquadro testo: Salva Referto, Riscrivi meglio, Anteprima Foglio */}
             <div className="flex items-center flex-wrap gap-2.5 pt-1">
               <button
                 type="button"
@@ -2992,6 +3210,19 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 )}
                 <span>{isRewritingReport ? 'Riscrittura in corso...' : 'Riscrivi meglio'}</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPrintBlockedHint(false);
+                  setShowPreviewModal(true);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#1D2C43] hover:bg-[#253A59] border-2 border-[#1D2C43] rounded-lg transition-colors cursor-pointer"
+                title="Mostra come apparirà il foglio stampato"
+              >
+                <Eye className="w-4 h-4 text-white" />
+                <span>Anteprima Foglio</span>
+              </button>
             </div>
 
             {rewriteError && (
@@ -3016,29 +3247,218 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
           </section>
         )}
 
-        {/* ------------------------------------------------------------ */}
-        {/* SEZIONE 3: ANTEPRIMA FOGLIO E AZIONI FINALI (Solo Medico)    */}
-        {/* ------------------------------------------------------------ */}
-        {isMedico && (
-          <section className="bg-white rounded-xl border border-slate-200 p-5 sm:p-6 shadow-sm">
-            <button
-              type="button"
-              onClick={() => {
-                setPrintBlockedHint(false);
-                setShowPreviewModal(true);
-              }}
-              className="w-full flex flex-col items-center justify-center gap-2.5 p-5 rounded-xl bg-[#1D2C43] hover:bg-[#253A59] text-white font-bold transition-all shadow-md active:scale-98 cursor-pointer group"
-              title="Mostra come apparirà il foglio stampato"
-            >
-              <div className="w-12 h-12 rounded-full bg-white/10 flex items-center justify-center group-hover:scale-105 transition-transform">
-                <Eye className="w-6 h-6 text-[#C8AC74]" />
-              </div>
-              <span className="text-base">Anteprima Foglio</span>
-            </button>
-          </section>
-        )}
-
       </main>
+
+      {/* ============================================================== */}
+      {/* 3B. CONFERMA SOSTITUZIONE / ACCODAMENTO MODELLO (Solo Medico)  */}
+      {/* ============================================================== */}
+      {isMedico && pendingTemplateApply && (
+        <div className="no-print fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            <div className="px-5 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <List className="w-4 h-4 text-[#C8AC74]" />
+                <h3 className="text-sm font-bold font-serif-clinical">
+                  Applica Modello: {pendingTemplateApply.title}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingTemplateApply(null)}
+                className="px-2.5 py-1 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Chiudi
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-[#1D2C43] leading-relaxed">
+                Nel riquadro del referto è già presente del testo. Sostituire il testo attuale o accodarlo in fondo?
+              </p>
+              <div className="flex items-center justify-end flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingTemplateApply(null)}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                >
+                  Annulla
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyPendingTemplate('append')}
+                  className="px-3.5 py-2 text-xs font-semibold text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-2 border-[#AE9260] rounded-lg cursor-pointer"
+                >
+                  Accoda in fondo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyPendingTemplate('replace')}
+                  className="px-3.5 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] border-2 border-[#1D2C43] rounded-lg cursor-pointer"
+                >
+                  Sostituisci testo
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 3C. MODALE GESTIONE MODELLI REFERTO (Solo Medico)              */}
+      {/* ============================================================== */}
+      {isMedico && showTemplatesManagerModal && (
+        <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            <div className="px-6 py-4 bg-[#1D2C43] text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <List className="w-5 h-5 text-[#C8AC74]" />
+                <h3 className="text-base font-bold font-serif-clinical">
+                  Gestisci Modelli Referto
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTemplatesManagerModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Chiudi
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 overflow-y-auto flex-1">
+              {/* Form Crea / Modifica Modello Personalizzato */}
+              <form
+                onSubmit={handleSaveCustomTemplate}
+                className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+              >
+                <h4 className="text-xs font-bold text-[#1D2C43] uppercase tracking-wider">
+                  {editingTemplateId ? 'Modifica modello personalizzato' : 'Nuovo modello personalizzato'}
+                </h4>
+
+                <div>
+                  <label
+                    htmlFor="template-title-input"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    Titolo modello *
+                  </label>
+                  <input
+                    id="template-title-input"
+                    type="text"
+                    value={templateTitleInput}
+                    onChange={(e) => {
+                      setTemplateTitleInput(e.target.value);
+                      if (templateFormError) setTemplateFormError(null);
+                    }}
+                    maxLength={80}
+                    placeholder="Es: Controllo Acne / Terapia Topica"
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold text-[#1D2C43] focus:outline-none focus:border-[#AE9260]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="template-content-input"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    Testo / schema del modello *
+                  </label>
+                  <textarea
+                    id="template-content-input"
+                    rows={5}
+                    value={templateContentInput}
+                    onChange={(e) => {
+                      setTemplateContentInput(e.target.value);
+                      if (templateFormError) setTemplateFormError(null);
+                    }}
+                    maxLength={8000}
+                    placeholder={'Anamnesi:\n\nEsame Obiettivo:\n\nTerapia:'}
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:border-[#AE9260] resize-y"
+                  />
+                </div>
+
+                {templateFormError && (
+                  <p className="text-xs text-[#7F1D2C] font-medium">{templateFormError}</p>
+                )}
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#1D2C43] hover:bg-[#253A59] rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-[#C8AC74]" />
+                    <span>{editingTemplateId ? 'Salva Modifiche' : 'Salva Modello'}</span>
+                  </button>
+                  {editingTemplateId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTemplateId('');
+                        setTemplateTitleInput('');
+                        setTemplateContentInput('');
+                        setTemplateFormError(null);
+                      }}
+                      className="px-3.5 py-2 text-xs font-semibold text-slate-600 bg-slate-200/70 hover:bg-slate-200 rounded-lg cursor-pointer"
+                    >
+                      Annulla modifica
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {/* Elenco Modelli Personalizzati */}
+              <div className="space-y-2.5">
+                <h4 className="text-xs font-bold text-[#1D2C43] uppercase tracking-wider">
+                  I tuoi modelli personalizzati ({customReportTemplates.length})
+                </h4>
+
+                {customReportTemplates.length === 0 ? (
+                  <div className="bg-slate-50 border border-dashed border-slate-300 rounded-lg p-4 text-xs text-slate-500 text-center">
+                    Nessun modello personalizzato creato. I 2 modelli preimpostati restano sempre disponibili nel menu &quot;Modelli&quot;.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {customReportTemplates.map((tpl) => (
+                      <div
+                        key={tpl.id}
+                        className="bg-white border border-slate-200 rounded-lg px-3.5 py-3 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-bold text-[#1D2C43] truncate">
+                            {tpl.title}
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-1 line-clamp-2 whitespace-pre-wrap">
+                            {tpl.content}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditCustomTemplate(tpl)}
+                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[#1D2C43] border border-slate-300 cursor-pointer"
+                            title="Modifica modello"
+                            aria-label="Modifica modello"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustomTemplate(tpl.id)}
+                            className="p-1.5 rounded-lg bg-white hover:bg-rose-50 text-[#7F1D2C] border border-[#7F1D2C]/50 cursor-pointer"
+                            title="Elimina modello"
+                            aria-label="Elimina modello"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ============================================================== */}
       {/* 4. ANTEPRIMA MODALE DEL FOGLIO A4 (Screen Only Modal)          */}
