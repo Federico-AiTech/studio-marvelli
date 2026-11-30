@@ -3248,9 +3248,6 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                     <>
                       <div className="space-y-4">
                         <div className="pb-3 border-b border-slate-100">
-                          <span className="block text-[10px] font-bold uppercase tracking-wider text-[#9C8050] mb-1">
-                            Patologia / Casistica
-                          </span>
                           <h3 className="text-lg font-bold text-[#1D2C43] font-serif-clinical leading-snug">
                             {activeVademecumEntry.condition}
                           </h3>
@@ -3358,9 +3355,6 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
               </div>
             )}
 
-            <p className="text-center text-xs text-slate-500 pt-1">
-              Prontuario personale ad uso interno del medico
-            </p>
           </section>
         ) : (
           <>
