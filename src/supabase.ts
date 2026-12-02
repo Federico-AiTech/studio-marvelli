@@ -34,6 +34,16 @@ export interface SupabaseVademecumRow {
   notes: string | null;
 }
 
+export interface SupabasePatientPhotoRow {
+  id: string;
+  patient_id: string;
+  file_path: string;
+  visit_date: string;
+  body_site: string;
+  notes: string | null;
+  created_at?: string;
+}
+
 const rawSupabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
 const supabaseUrl = rawSupabaseUrl.trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();

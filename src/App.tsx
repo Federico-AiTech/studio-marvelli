@@ -42,7 +42,10 @@ import {
   Plus,
   BookOpen,
   Copy,
-  ArrowLeft
+  ArrowLeft,
+  Camera,
+  ZoomIn,
+  ZoomOut
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import { BlobWriter, TextReader, ZipWriter } from '@zip.js/zip.js';
@@ -59,6 +62,7 @@ import {
   SupabasePatientRow,
   SupabaseReportRow,
   SupabaseVademecumRow,
+  SupabasePatientPhotoRow,
   splitFullName,
   joinFullName,
 } from './supabase';
@@ -111,6 +115,102 @@ interface ReportTemplate {
   content: string;
   isDefault?: boolean;
 }
+
+interface PatientPhotoItem extends SupabasePatientPhotoRow {
+  signedUrl: string | null;
+}
+
+const PATIENT_PHOTOS_BUCKET = 'patient-photos';
+
+const normalizePatientPhotoStoragePath = (rawPath: string): string => {
+  const trimmed = rawPath.trim().replace(/^\/+/, '');
+  if (trimmed.toLowerCase().startsWith(`${PATIENT_PHOTOS_BUCKET}/`)) {
+    return trimmed.slice(PATIENT_PHOTOS_BUCKET.length + 1);
+  }
+  return trimmed;
+};
+
+const extractPhotoTimestampFromPath = (filePath: string): number => {
+  const match = filePath.match(/(\d{10,})\.[a-z0-9]+$/i);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+};
+
+const compressClinicalImageToJpeg = async (
+  file: File,
+  maxDimension = 1600,
+  quality = 0.82
+): Promise<Blob> => {
+  const renderToJpegBlob = async (
+    source: CanvasImageSource,
+    srcWidth: number,
+    srcHeight: number
+  ): Promise<Blob> => {
+    const longestSide = Math.max(srcWidth, srcHeight);
+    const scale = longestSide > maxDimension ? maxDimension / longestSide : 1;
+    const targetW = Math.max(1, Math.round(srcWidth * scale));
+    const targetH = Math.max(1, Math.round(srcHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Contesto grafico 2D non disponibile.');
+    }
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => {
+          if (blob) {
+            resolve(blob);
+          } else {
+            reject(new Error('Impossibile convertire immagine in JPEG.'));
+          }
+        },
+        'image/jpeg',
+        quality
+      );
+    });
+  };
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      try {
+        return await renderToJpegBlob(bitmap, bitmap.width, bitmap.height);
+      } finally {
+        bitmap.close();
+      }
+    } catch {
+      // Fallback via HTMLImageElement
+    }
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Formato immagine non leggibile (${file.name}).`));
+      el.src = objectUrl;
+    });
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (!w || !h) {
+      throw new Error(`Dimensioni immagine non valide (${file.name}).`);
+    }
+    return await renderToJpegBlob(img, w, h);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+};
 
 const DEFAULT_REPORT_TEMPLATES: ReportTemplate[] = [
   {
@@ -512,7 +612,45 @@ export default function App() {
   const [dirEditPhone, setDirEditPhone] = useState<string>('');
   const [dirEditNotes, setDirEditNotes] = useState<string>('');
   const [confirmDirectoryDeleteId, setConfirmDirectoryDeleteId] = useState<string>('');
+  const [confirmDirReportDeleteId, setConfirmDirReportDeleteId] = useState<string>('');
   const signatureInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Archivio Fotografico Pazienti (Supabase Storage private bucket 'patient-photos' + tabella 'patient_photos')
+  const [photosByPatient, setPhotosByPatient] = useState<Record<string, PatientPhotoItem[]>>({});
+  const [photosLoadingPatientId, setPhotosLoadingPatientId] = useState<string>('');
+  const [photosError, setPhotosError] = useState<string | null>(null);
+  const [photosAccessDenied, setPhotosAccessDenied] = useState<boolean>(false);
+  const [showPhotoUploadModal, setShowPhotoUploadModal] = useState<boolean>(false);
+  const [photoUploadFiles, setPhotoUploadFiles] = useState<File[]>([]);
+  const [photoUploadDate, setPhotoUploadDate] = useState<string>(() =>
+    toItalianSlashDate(new Date().toISOString().split('T')[0])
+  );
+  const [photoUploadBodySite, setPhotoUploadBodySite] = useState<string>('');
+  const [photoUploadNotes, setPhotoUploadNotes] = useState<string>('');
+  const [photoUploadSaving, setPhotoUploadSaving] = useState<boolean>(false);
+  const [photoUploadProgress, setPhotoUploadProgress] = useState<string>('');
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const photoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [lightboxPhotoId, setLightboxPhotoId] = useState<string>('');
+  const [lightboxZoomed, setLightboxZoomed] = useState<boolean>(false);
+  const [confirmPhotoDeleteId, setConfirmPhotoDeleteId] = useState<string>('');
+  const [deletingPhotoId, setDeletingPhotoId] = useState<string>('');
+
+  const directoryList = useMemo<Patient[]>(() => {
+    const dq = directorySearch.trim().toLowerCase();
+    return patients.filter((p) => {
+      if (!dq) return true;
+      return (
+        p.fullName.toLowerCase().includes(dq) ||
+        p.fiscalCode.toLowerCase().includes(dq)
+      );
+    });
+  }, [patients, directorySearch]);
+
+  const activeDirPatient = useMemo<Patient | null>(
+    () => patients.find((p) => p.id === directoryPatientId) || directoryList[0] || null,
+    [patients, directoryPatientId, directoryList]
+  );
 
   // Firma autografa del medico sincronizzata su Firestore
   const [doctorSignature, setDoctorSignature] = useState<DoctorSignature | null>(null);
@@ -631,6 +769,21 @@ export default function App() {
       setIsDirectoryReportOpen(false);
       setIsEditingDirectoryPatient(false);
       setConfirmDirectoryDeleteId('');
+      setConfirmDirReportDeleteId('');
+      setPhotosByPatient({});
+      setPhotosLoadingPatientId('');
+      setPhotosError(null);
+      setPhotosAccessDenied(false);
+      setShowPhotoUploadModal(false);
+      setPhotoUploadFiles([]);
+      setPhotoUploadBodySite('');
+      setPhotoUploadNotes('');
+      setPhotoUploadError(null);
+      setPhotoUploadProgress('');
+      setLightboxPhotoId('');
+      setLightboxZoomed(false);
+      setConfirmPhotoDeleteId('');
+      setDeletingPhotoId('');
       setLocalBackups([]);
       setNewAccountEmail('');
       setEmailConfirmPassword('');
@@ -1141,6 +1294,144 @@ export default function App() {
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  // Carica Archivio Fotografico (metadati + Signed URLs temporanei) per il paziente selezionato in "Pazienti"
+  useEffect(() => {
+    if (!showPatientsModal || !authUser || !activeDirPatient?.id) {
+      return;
+    }
+
+    let cancelled = false;
+    const targetPatientId = activeDirPatient.id;
+
+    const loadPhotos = async () => {
+      setPhotosLoadingPatientId(targetPatientId);
+      setPhotosError(null);
+      setPhotosAccessDenied(false);
+
+      const { data, error } = await supabase
+        .from('patient_photos')
+        .select('id, patient_id, file_path, visit_date, body_site, notes')
+        .eq('patient_id', targetPatientId)
+        .order('visit_date', { ascending: false });
+
+      if (cancelled) return;
+
+      if (error) {
+        const lowerMsg = (error.message || '').toLowerCase();
+        const isRlsDenied =
+          error.code === '42501' ||
+          lowerMsg.includes('permission denied') ||
+          lowerMsg.includes('row-level security');
+        setPhotosLoadingPatientId('');
+        if (isRlsDenied && !isMedico) {
+          setPhotosAccessDenied(true);
+          return;
+        }
+        setPhotosError(
+          formatSupabaseWriteError(error, 'Impossibile caricare le foto cliniche')
+        );
+        return;
+      }
+
+      const rows = (Array.isArray(data) ? data : []) as SupabasePatientPhotoRow[];
+      const sortedRows = [...rows].sort((a, b) => {
+        const byDate = (b.visit_date || '').localeCompare(a.visit_date || '');
+        if (byDate !== 0) return byDate;
+        return (
+          extractPhotoTimestampFromPath(b.file_path || '') -
+          extractPhotoTimestampFromPath(a.file_path || '')
+        );
+      });
+
+      if (sortedRows.length === 0) {
+        setPhotosByPatient((prev) => ({ ...prev, [targetPatientId]: [] }));
+        setPhotosLoadingPatientId('');
+        return;
+      }
+
+      const normalizedPaths = sortedRows.map((row) =>
+        normalizePatientPhotoStoragePath(row.file_path || '')
+      );
+      const signedMap = new Map<string, string | null>();
+
+      const { data: signedList, error: signedErr } = await supabase.storage
+        .from(PATIENT_PHOTOS_BUCKET)
+        .createSignedUrls(normalizedPaths, 3600);
+
+      if (cancelled) return;
+
+      if (!signedErr && Array.isArray(signedList)) {
+        signedList.forEach((entry, idx) => {
+          const pathKey = normalizedPaths[idx];
+          signedMap.set(entry.path || pathKey, entry.signedUrl || null);
+        });
+      } else {
+        await Promise.all(
+          normalizedPaths.map(async (path) => {
+            if (!path) return;
+            const { data: singleData } = await supabase.storage
+              .from(PATIENT_PHOTOS_BUCKET)
+              .createSignedUrl(path, 3600);
+            signedMap.set(path, singleData?.signedUrl || null);
+          })
+        );
+      }
+
+      if (cancelled) return;
+
+      const hydrated: PatientPhotoItem[] = sortedRows.map((row) => {
+        const normalizedPath = normalizePatientPhotoStoragePath(row.file_path || '');
+        return {
+          ...row,
+          signedUrl: signedMap.get(normalizedPath) || null,
+        };
+      });
+
+      setPhotosByPatient((prev) => ({
+        ...prev,
+        [targetPatientId]: hydrated,
+      }));
+      setPhotosLoadingPatientId('');
+    };
+
+    void loadPhotos();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showPatientsModal, activeDirPatient?.id, authUser?.id, isMedico]);
+
+  // Chiude la Lightbox o naviga tra le foto con Esc / Frecce
+  useEffect(() => {
+    if (!lightboxPhotoId) return;
+    const currentPhotos = activeDirPatient ? photosByPatient[activeDirPatient.id] || [] : [];
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxPhotoId('');
+        setLightboxZoomed(false);
+        setConfirmPhotoDeleteId('');
+      } else if (e.key === 'ArrowRight' && currentPhotos.length > 1) {
+        const idx = currentPhotos.findIndex((item) => item.id === lightboxPhotoId);
+        if (idx >= 0) {
+          const next = currentPhotos[(idx + 1) % currentPhotos.length];
+          setLightboxPhotoId(next.id);
+          setLightboxZoomed(false);
+          setConfirmPhotoDeleteId('');
+        }
+      } else if (e.key === 'ArrowLeft' && currentPhotos.length > 1) {
+        const idx = currentPhotos.findIndex((item) => item.id === lightboxPhotoId);
+        if (idx >= 0) {
+          const prev = currentPhotos[(idx - 1 + currentPhotos.length) % currentPhotos.length];
+          setLightboxPhotoId(prev.id);
+          setLightboxZoomed(false);
+          setConfirmPhotoDeleteId('');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxPhotoId, activeDirPatient, photosByPatient]);
 
   // Precarica il logo ufficiale in Data URL per inserirlo nel PDF
   useEffect(() => {
@@ -1819,14 +2110,43 @@ export default function App() {
     }
     if (directoryReportId === reportId) {
       setDirectoryReportId('');
+      setIsDirectoryReportOpen(false);
+    }
+    if (confirmDirReportDeleteId === reportId) {
+      setConfirmDirReportDeleteId('');
     }
     showNotification('Referto rimosso dallo storico del paziente');
+  };
+
+  const handleRequestDeleteDirectoryReport = async (reportId: string, patientId: string) => {
+    if (confirmDirReportDeleteId !== reportId) {
+      setConfirmDirReportDeleteId(reportId);
+      window.setTimeout(() => {
+        setConfirmDirReportDeleteId((prev) => (prev === reportId ? '' : prev));
+      }, 4000);
+      return;
+    }
+    setConfirmDirReportDeleteId('');
+    await handleDeleteSavedReport(reportId, patientId);
   };
 
   const deletePatientAndReports = async (targetPatientId: string) => {
     if (!authUser) return;
     const p = patients.find((item) => item.id === targetPatientId);
     if (!p) return;
+
+    if (isMedico) {
+      const { data: photoRows } = await supabase
+        .from('patient_photos')
+        .select('file_path')
+        .eq('patient_id', targetPatientId);
+      const pathsToRemove = (Array.isArray(photoRows) ? photoRows : [])
+        .map((r) => normalizePatientPhotoStoragePath(String((r as { file_path?: string }).file_path || '')))
+        .filter(Boolean);
+      if (pathsToRemove.length > 0) {
+        await supabase.storage.from(PATIENT_PHOTOS_BUCKET).remove(pathsToRemove);
+      }
+    }
 
     const { error } = await supabase.from('patients').delete().eq('id', targetPatientId);
     if (error) {
@@ -1845,12 +2165,19 @@ export default function App() {
       delete next[targetPatientId];
       return next;
     });
+    setPhotosByPatient((prev) => {
+      const next = { ...prev };
+      delete next[targetPatientId];
+      return next;
+    });
     if (selectedPatientId === targetPatientId) {
       handleNewPatient();
     }
     if (directoryPatientId === targetPatientId) {
       setDirectoryPatientId('');
       setDirectoryReportId('');
+      setLightboxPhotoId('');
+      setShowPhotoUploadModal(false);
     }
     showNotification(`"${p.fullName}" rimosso dalla rubrica`);
   };
@@ -2193,10 +2520,6 @@ export default function App() {
       setVademecumFormError('Inserisci la patologia o casistica.');
       return;
     }
-    if (!therapy) {
-      setVademecumFormError('Inserisci la terapia o i farmaci.');
-      return;
-    }
 
     setVademecumSaving(true);
     setVademecumFormError(null);
@@ -2298,6 +2621,228 @@ export default function App() {
     setVademecumEntries((prev) => prev.filter((item) => item.id !== id));
     setConfirmVademecumDeleteId('');
     showNotification('Scheda eliminata dal Vademecum');
+  };
+
+  // --- ARCHIVIO FOTOGRAFICO PAZIENTI ---
+  const handlePhotoDateInput = (raw: string) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 8);
+    let formatted = digits;
+    if (digits.length > 4) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+    } else if (digits.length > 2) {
+      formatted = `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    }
+    setPhotoUploadDate(formatted);
+  };
+
+  const handleOpenPhotoUploadModal = () => {
+    if (!isMedico || !activeDirPatient) return;
+    setPhotoUploadFiles([]);
+    setPhotoUploadDate(toItalianSlashDate(new Date().toISOString().split('T')[0]));
+    setPhotoUploadBodySite('');
+    setPhotoUploadNotes('');
+    setPhotoUploadError(null);
+    setPhotoUploadProgress('');
+    setShowPhotoUploadModal(true);
+  };
+
+  const handlePhotoFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (selected.length === 0) return;
+
+    const validImages = selected.filter((f) => {
+      if (f.type && f.type.startsWith('image/')) return true;
+      return /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(f.name);
+    });
+
+    if (validImages.length === 0) {
+      setPhotoUploadError('Seleziona almeno un file immagine valido (JPG, PNG, WebP).');
+      return;
+    }
+
+    setPhotoUploadError(
+      validImages.length < selected.length
+        ? 'Alcuni file non immagine sono stati esclusi.'
+        : null
+    );
+    setPhotoUploadFiles((prev) => [...prev, ...validImages].slice(0, 20));
+  };
+
+  const handleUploadPatientPhotos = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authUser || !isMedico || !activeDirPatient) return;
+
+    if (photoUploadFiles.length === 0) {
+      setPhotoUploadError('Seleziona almeno una foto da caricare.');
+      return;
+    }
+
+    const bodySite = photoUploadBodySite.trim().slice(0, 140);
+    if (!bodySite) {
+      setPhotoUploadError('Indica la sede anatomica (es. Dorso, Spalla dx, Viso).');
+      return;
+    }
+
+    const isoVisitDate = toIsoDateString(photoUploadDate);
+    const trimmedNotes = photoUploadNotes.trim().slice(0, 1000);
+    const targetPatientId = activeDirPatient.id;
+
+    setPhotoUploadSaving(true);
+    setPhotoUploadError(null);
+
+    const uploadedItems: PatientPhotoItem[] = [];
+    const baseTimestamp = Date.now();
+
+    try {
+      for (let i = 0; i < photoUploadFiles.length; i += 1) {
+        const file = photoUploadFiles[i];
+        setPhotoUploadProgress(
+          `Compressione e caricamento ${i + 1} di ${photoUploadFiles.length}...`
+        );
+
+        const compressedBlob = await compressClinicalImageToJpeg(file, 1600, 0.82);
+        const timestamp = baseTimestamp + i;
+        const storagePath = `${targetPatientId}/${timestamp}.jpg`;
+
+        const { error: uploadErr } = await supabase.storage
+          .from(PATIENT_PHOTOS_BUCKET)
+          .upload(storagePath, compressedBlob, {
+            contentType: 'image/jpeg',
+            cacheControl: '3600',
+            upsert: false,
+          });
+
+        if (uploadErr) {
+          throw new Error(
+            uploadErr.message || `Errore caricamento Storage (${file.name}).`
+          );
+        }
+
+        const { data: insertedRow, error: insertErr } = await supabase
+          .from('patient_photos')
+          .insert({
+            patient_id: targetPatientId,
+            file_path: storagePath,
+            visit_date: isoVisitDate,
+            body_site: bodySite,
+            notes: trimmedNotes || null,
+          })
+          .select('id, patient_id, file_path, visit_date, body_site, notes')
+          .single();
+
+        if (insertErr || !insertedRow) {
+          await supabase.storage.from(PATIENT_PHOTOS_BUCKET).remove([storagePath]);
+          throw new Error(
+            formatSupabaseWriteError(insertErr, 'Errore salvataggio metadati foto')
+          );
+        }
+
+        const { data: signedData } = await supabase.storage
+          .from(PATIENT_PHOTOS_BUCKET)
+          .createSignedUrl(storagePath, 3600);
+
+        uploadedItems.push({
+          ...(insertedRow as SupabasePatientPhotoRow),
+          signedUrl: signedData?.signedUrl || null,
+        });
+      }
+
+      setPhotosByPatient((prev) => {
+        const merged = [...uploadedItems, ...(prev[targetPatientId] || [])];
+        merged.sort((a, b) => {
+          const byDate = (b.visit_date || '').localeCompare(a.visit_date || '');
+          if (byDate !== 0) return byDate;
+          return (
+            extractPhotoTimestampFromPath(b.file_path || '') -
+            extractPhotoTimestampFromPath(a.file_path || '')
+          );
+        });
+        return {
+          ...prev,
+          [targetPatientId]: merged,
+        };
+      });
+
+      setShowPhotoUploadModal(false);
+      setPhotoUploadFiles([]);
+      setPhotoUploadBodySite('');
+      setPhotoUploadNotes('');
+      setPhotoUploadProgress('');
+      showNotification(
+        uploadedItems.length === 1
+          ? 'Foto clinica caricata in Archivio Fotografico'
+          : `${uploadedItems.length} foto cliniche caricate in Archivio Fotografico`
+      );
+    } catch (err) {
+      if (uploadedItems.length > 0) {
+        setPhotosByPatient((prev) => ({
+          ...prev,
+          [targetPatientId]: [...uploadedItems, ...(prev[targetPatientId] || [])],
+        }));
+      }
+      setPhotoUploadError(
+        err instanceof Error ? err.message : 'Errore durante il caricamento delle foto.'
+      );
+    } finally {
+      setPhotoUploadSaving(false);
+      setPhotoUploadProgress('');
+    }
+  };
+
+  const handleDeletePatientPhoto = async (photo: PatientPhotoItem) => {
+    if (!authUser || !isMedico) return;
+    if (confirmPhotoDeleteId !== photo.id) {
+      setConfirmPhotoDeleteId(photo.id);
+      window.setTimeout(() => {
+        setConfirmPhotoDeleteId((prev) => (prev === photo.id ? '' : prev));
+      }, 4000);
+      return;
+    }
+
+    setDeletingPhotoId(photo.id);
+    const storagePath = normalizePatientPhotoStoragePath(photo.file_path || '');
+
+    if (storagePath) {
+      const { error: storageErr } = await supabase.storage
+        .from(PATIENT_PHOTOS_BUCKET)
+        .remove([storagePath]);
+
+      if (storageErr && !/not\s*found/i.test(storageErr.message || '')) {
+        setDeletingPhotoId('');
+        showNotification(`Errore eliminazione file Storage: ${storageErr.message}`, 5500);
+        return;
+      }
+    }
+
+    const { error: dbErr } = await supabase
+      .from('patient_photos')
+      .delete()
+      .eq('id', photo.id);
+
+    setDeletingPhotoId('');
+    if (dbErr) {
+      showNotification(
+        formatSupabaseWriteError(dbErr, 'Errore durante l’eliminazione della foto'),
+        6500
+      );
+      return;
+    }
+
+    const targetPatientId = photo.patient_id;
+    const remaining = (photosByPatient[targetPatientId] || []).filter(
+      (item) => item.id !== photo.id
+    );
+    setPhotosByPatient((prev) => ({
+      ...prev,
+      [targetPatientId]: remaining,
+    }));
+    setConfirmPhotoDeleteId('');
+    if (lightboxPhotoId === photo.id) {
+      setLightboxPhotoId('');
+      setLightboxZoomed(false);
+    }
+    showNotification('Foto eliminata dall’archivio');
   };
 
   // --- DETTATURA VOCALE ---
@@ -3258,7 +3803,13 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                             Terapia / Farmaci
                           </span>
                           <div className="bg-[#F8F9FA] border border-slate-200 rounded-lg p-3.5 text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap">
-                            {activeVademecumEntry.therapy}
+                            {activeVademecumEntry.therapy && activeVademecumEntry.therapy.trim().length > 0 ? (
+                              activeVademecumEntry.therapy
+                            ) : (
+                              <span className="text-slate-400 italic text-xs">
+                                Nessuna terapia indicata
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -3297,8 +3848,9 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                       <div className="pt-3 border-t border-slate-100 flex items-center justify-between flex-wrap gap-2">
                         <button
                           type="button"
+                          disabled={!activeVademecumEntry.therapy || !activeVademecumEntry.therapy.trim()}
                           onClick={() => handleCopyVademecumTherapy(activeVademecumEntry)}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border-2 transition-colors cursor-pointer ${
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                             copiedVademecumId === activeVademecumEntry.id
                               ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
                               : 'text-[#1D2C43] bg-slate-100 hover:bg-slate-200 border-[#AE9260]'
@@ -3507,7 +4059,6 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 type="email"
                 value={patientEmail}
                 onChange={(e) => setPatientEmail(e.target.value)}
-                placeholder="esempio@email.it"
                 maxLength={160}
                 className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
@@ -3523,7 +4074,6 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                 inputMode="numeric"
                 value={patientPhone}
                 onChange={(e) => setPatientPhone(e.target.value.replace(/[^\d+\s]/g, ''))}
-                placeholder="Es: 3381234567"
                 maxLength={30}
                 className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
               />
@@ -3855,11 +4405,10 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                   htmlFor="vademecum-therapy"
                   className="block text-xs font-bold text-slate-700 mb-1"
                 >
-                  Terapia / Farmaci *
+                  Terapia / Farmaci
                 </label>
                 <textarea
                   id="vademecum-therapy"
-                  required
                   rows={4}
                   maxLength={5000}
                   value={vademecumTherapyInput}
@@ -3877,7 +4426,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                   htmlFor="vademecum-notes"
                   className="block text-xs font-bold text-slate-700 mb-1"
                 >
-                  Note cliniche (facoltative)
+                  Note
                 </label>
                 <textarea
                   id="vademecum-notes"
@@ -5150,27 +5699,19 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
       {/* 4D. MODALE ELENCO PAZIENTI (Scheda e Storico)                  */}
       {/* ============================================================== */}
       {showPatientsModal && (() => {
-        const dq = directorySearch.trim().toLowerCase();
-        const directoryList = patients.filter((p) => {
-          if (!dq) return true;
-          return (
-            p.fullName.toLowerCase().includes(dq) ||
-            p.fiscalCode.toLowerCase().includes(dq)
-          );
-        });
-        const activeDirPatient =
-          patients.find((p) => p.id === directoryPatientId) || directoryList[0] || null;
         const activeDirVisits: SavedReport[] = activeDirPatient?.savedReports
           ? [...activeDirPatient.savedReports].sort((a, b) => {
-              const byDate = (a.visitDate || '').localeCompare(b.visitDate || '');
+              const byDate = (b.visitDate || '').localeCompare(a.visitDate || '');
               if (byDate !== 0) return byDate;
-              return (a.savedAt || '').localeCompare(b.savedAt || '');
+              return (b.savedAt || '').localeCompare(a.savedAt || '');
             })
           : [];
-        const activeDirReport =
-          (directoryReportId && activeDirVisits.find((r) => r.id === directoryReportId)) ||
-          activeDirVisits[activeDirVisits.length - 1] ||
-          null;
+        const activeDirPhotos: PatientPhotoItem[] = activeDirPatient
+          ? photosByPatient[activeDirPatient.id] || []
+          : [];
+        const isLoadingDirPhotos = Boolean(
+          activeDirPatient && photosLoadingPatientId === activeDirPatient.id
+        );
 
         return (
           <div className="no-print fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -5243,6 +5784,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                               setIsDirectoryReportOpen(false);
                               setIsEditingDirectoryPatient(false);
                               setConfirmDirectoryDeleteId('');
+                              setConfirmDirReportDeleteId('');
                             }}
                             className={`w-full text-left px-4 py-3 transition-colors cursor-pointer ${
                               isSelected
@@ -5390,7 +5932,6 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                                 value={dirEditEmail}
                                 onChange={(e) => setDirEditEmail(e.target.value)}
                                 maxLength={160}
-                                placeholder="esempio@email.it"
                                 className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
                               />
                             </div>
@@ -5404,13 +5945,12 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                                 value={dirEditPhone}
                                 onChange={(e) => setDirEditPhone(e.target.value.replace(/[^\d+\s]/g, ''))}
                                 maxLength={30}
-                                placeholder="Es: 338 1234567"
                                 className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
                               />
                             </div>
                             <div className="sm:col-span-2">
                               <label className="block font-bold text-slate-600 mb-1">
-                                Note Cliniche
+                                Note
                               </label>
                               <textarea
                                 value={dirEditNotes}
@@ -5452,7 +5992,7 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                             {activeDirPatient.notes && (
                               <div className="sm:col-span-2 pt-2 border-t border-slate-200">
                                 <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px] block mb-0.5">
-                                  Note Cliniche
+                                  Note
                                 </span>
                                 <p className="text-xs text-[#1D2C43] whitespace-pre-wrap">
                                   {activeDirPatient.notes}
@@ -5483,97 +6023,531 @@ Data Visita: ${formatItalianDate(visitDate)}${notesLine}`;
                               Nessuna visita precedente registrata per questo paziente.
                             </div>
                           ) : (
-                            <>
-                              <div className="flex items-center gap-2 overflow-x-auto pb-2">
-                                {activeDirVisits.map((rep, idx) => {
-                                  const parts = formatTimelineDateParts(rep.visitDate);
-                                  const isActive = activeDirReport?.id === rep.id;
-                                  const isLatest = idx === activeDirVisits.length - 1;
-                                  return (
-                                    <button
-                                      key={rep.id}
-                                      type="button"
-                                      onClick={() => {
-                                        setDirectoryReportId(rep.id);
-                                        setIsDirectoryReportOpen(false);
-                                      }}
-                                      className={`shrink-0 rounded-xl px-3.5 py-2 border-2 text-left transition-all cursor-pointer ${
-                                        isActive
-                                          ? 'bg-[#F6F1E7] border-[#AE9260] shadow-xs'
-                                          : 'bg-slate-50 hover:bg-slate-100 border-slate-200'
-                                      }`}
-                                    >
-                                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#9C8050]">
-                                        {isLatest ? 'Più recente' : `Visita ${idx + 1}`}
-                                      </div>
-                                      <div className="text-xs font-bold font-mono text-[#1D2C43]">
-                                        {parts.slash}
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                            <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-200 overflow-hidden">
+                              {activeDirVisits.map((rep, idx) => {
+                                const isExpanded =
+                                  isDirectoryReportOpen && directoryReportId === rep.id;
+                                const isConfirmingDelete = confirmDirReportDeleteId === rep.id;
+                                const previewText =
+                                  (rep.text || '').replace(/\s+/g, ' ').trim() || 'Nessun testo';
 
-                              {activeDirReport && (
-                                <div className="mt-3 rounded-xl border-2 border-[#DFD0B2] bg-[#F6F1E7]/35 p-4">
-                                  <div
-                                    className={`flex items-center justify-between flex-wrap gap-2 ${
-                                      isDirectoryReportOpen ? 'pb-3 mb-3 border-b border-[#DFD0B2]/70' : ''
-                                    }`}
-                                  >
-                                    <div>
-                                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#9C8050]">
-                                        Visita selezionata
+                                return (
+                                  <div key={rep.id}>
+                                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[#F8F9FA] transition-colors">
+                                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                                        <span className="shrink-0 text-xs font-bold text-[#1D2C43] whitespace-nowrap">
+                                          {formatItalianDate(rep.visitDate)}
+                                        </span>
+                                        {idx === 0 && (
+                                          <span className="shrink-0 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[#F6F1E7] border border-[#DFD0B2] text-[#9C8050] whitespace-nowrap">
+                                            Più recente
+                                          </span>
+                                        )}
+                                        <span className="min-w-0 flex-1 truncate text-xs text-slate-500">
+                                          {previewText}
+                                        </span>
                                       </div>
-                                      <div className="text-sm font-bold text-[#1D2C43]">
-                                        {formatItalianDate(activeDirReport.visitDate)}
+
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (isExpanded) {
+                                              setIsDirectoryReportOpen(false);
+                                              setDirectoryReportId('');
+                                            } else {
+                                              setDirectoryReportId(rep.id);
+                                              setIsDirectoryReportOpen(true);
+                                            }
+                                          }}
+                                          className="px-2.5 py-1 rounded-md bg-[#1D2C43] hover:bg-[#253A59] text-white text-[11px] font-bold whitespace-nowrap cursor-pointer transition-colors"
+                                        >
+                                          Apri referto
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleRequestDeleteDirectoryReport(rep.id, activeDirPatient.id)
+                                          }
+                                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                                            isConfirmingDelete
+                                              ? 'bg-[#7F1D2C] hover:bg-[#641521] text-white border-[#7F1D2C]'
+                                              : 'bg-white hover:bg-slate-100 text-[#7F1D2C] border-[#7F1D2C]'
+                                          }`}
+                                          title="Elimina questo referto salvato"
+                                          aria-label="Elimina referto salvato"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                          {isConfirmingDelete && <span>Conferma?</span>}
+                                        </button>
                                       </div>
                                     </div>
-                                    <div className="flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => setIsDirectoryReportOpen((prev) => !prev)}
-                                        className="px-3 py-1.5 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer"
-                                      >
-                                        Apri referto
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleDeleteSavedReport(activeDirReport.id, activeDirPatient.id)
-                                        }
-                                        className="p-1.5 rounded-lg bg-white hover:bg-slate-100 text-[#7F1D2C] border border-[#7F1D2C] cursor-pointer"
-                                        title="Elimina questo referto salvato"
-                                        aria-label="Elimina referto salvato"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
+
+                                    {isExpanded && (
+                                      <div className="bg-[#F6F1E7]/35 border-t border-[#DFD0B2]/70 px-4 py-3 space-y-2.5">
+                                        {rep.clinicalNotes && (
+                                          <div className="rounded-lg bg-white border border-[#DFD0B2] px-3 py-2 text-xs text-[#1D2C43]">
+                                            <strong className="text-[#9C8050]">Note:</strong>{' '}
+                                            {rep.clinicalNotes}
+                                          </div>
+                                        )}
+                                        <div className="bg-white border border-slate-200 rounded-lg p-3.5 text-xs sm:text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap max-h-60 overflow-y-auto">
+                                          {rep.text}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Archivio Fotografico del Paziente (Supabase Storage privato + patient_photos) */}
+                      {(!photosAccessDenied || isMedico) && (
+                        <div className="pt-4 border-t border-slate-200">
+                          <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+                            <div className="flex items-center gap-2">
+                              <Camera className="w-4 h-4 text-[#9C8050]" />
+                              <h5 className="text-sm font-bold text-[#1D2C43]">
+                                Archivio Fotografico
+                              </h5>
+                              <span className="text-xs font-bold px-2.5 py-0.5 rounded-md bg-[#F6F1E7] border border-[#DFD0B2] text-[#1D2C43]">
+                                {activeDirPhotos.length} foto
+                              </span>
+                            </div>
+                            {isMedico && (
+                              <button
+                                type="button"
+                                onClick={handleOpenPhotoUploadModal}
+                                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer transition-colors"
+                              >
+                                <Camera className="w-3.5 h-3.5 text-[#C8AC74]" />
+                                <span>+ Carica Foto</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {photosError && (
+                            <div className="mb-3 rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-[#7F1D2C]">
+                              {photosError}
+                            </div>
+                          )}
+
+                          {isLoadingDirPhotos ? (
+                            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-xs text-slate-500 flex items-center justify-center gap-2">
+                              <Loader2 className="w-4 h-4 animate-spin text-[#9C8050]" />
+                              <span>Caricamento archivio fotografico...</span>
+                            </div>
+                          ) : activeDirPhotos.length === 0 ? (
+                            <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/70 px-4 py-6 text-xs text-slate-500 text-center">
+                              Nessuna foto clinica archiviata per questo paziente.
+                            </div>
+                          ) : (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                              {activeDirPhotos.map((photo) => (
+                                <button
+                                  key={photo.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setLightboxPhotoId(photo.id);
+                                    setLightboxZoomed(false);
+                                    setConfirmPhotoDeleteId('');
+                                  }}
+                                  className="group text-left rounded-xl border border-slate-200 bg-white hover:border-[#AE9260] hover:shadow-sm overflow-hidden transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40"
+                                >
+                                  <div className="aspect-square bg-slate-100 overflow-hidden relative">
+                                    {photo.signedUrl ? (
+                                      <img
+                                        src={photo.signedUrl}
+                                        alt={`${photo.body_site} - ${toItalianSlashDate(photo.visit_date)}`}
+                                        loading="lazy"
+                                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                      />
+                                    ) : (
+                                      <div className="w-full h-full flex items-center justify-center text-[11px] text-slate-400 px-2 text-center">
+                                        Anteprima non disponibile
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="p-2">
+                                    <div className="text-[11px] font-bold font-mono text-[#9C8050] truncate">
+                                      {toItalianSlashDate(photo.visit_date) || 'Data N/D'}
+                                    </div>
+                                    <div className="text-xs font-semibold text-[#1D2C43] truncate">
+                                      {photo.body_site || 'Sede non indicata'}
                                     </div>
                                   </div>
-
-                                  {isDirectoryReportOpen && (
-                                    <>
-                                      {activeDirReport.clinicalNotes && (
-                                        <div className="mb-3 rounded-lg bg-white border border-[#DFD0B2] px-3 py-2 text-xs text-[#1D2C43]">
-                                          <strong className="text-[#9C8050]">Note Cliniche:</strong>{' '}
-                                          {activeDirReport.clinicalNotes}
-                                        </div>
-                                      )}
-
-                                      <div className="bg-white border border-slate-200 rounded-lg p-3.5 text-xs sm:text-sm text-[#1D2C43] leading-relaxed whitespace-pre-wrap max-h-60 overflow-y-auto">
-                                        {activeDirReport.text}
-                                      </div>
-                                    </>
-                                  )}
-                                </div>
-                              )}
-                            </>
+                                </button>
+                              ))}
+                            </div>
                           )}
                         </div>
                       )}
                     </>
                   )}
                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ============================================================== */}
+      {/* 4E. MODALE CARICA FOTO CLINICHE (Archivio Fotografico)         */}
+      {/* ============================================================== */}
+      {showPhotoUploadModal && activeDirPatient && isMedico && (
+        <div className="no-print fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl overflow-hidden animate-fade-in border border-slate-300">
+            <div className="px-5 py-3.5 bg-[#1D2C43] text-white flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Camera className="w-4 h-4 text-[#C8AC74]" />
+                <div>
+                  <h3 className="text-sm font-bold font-serif-clinical">
+                    Carica Foto Cliniche
+                  </h3>
+                  <p className="text-[11px] text-slate-300 truncate max-w-xs">
+                    {activeDirPatient.fullName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={photoUploadSaving}
+                onClick={() => setShowPhotoUploadModal(false)}
+                className="p-1.5 rounded-lg bg-[#253A59] hover:bg-[#2F486E] text-slate-200 cursor-pointer disabled:opacity-50"
+                aria-label="Chiudi modulo caricamento foto"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUploadPatientPhotos} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Foto *
+                </label>
+                <input
+                  ref={photoFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={handlePhotoFilesSelected}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={photoUploadSaving}
+                  onClick={() => photoFileInputRef.current?.click()}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl border-2 border-dashed border-slate-300 hover:border-[#AE9260] bg-[#F8F9FA] text-xs font-semibold text-[#1D2C43] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4 text-[#9C8050]" />
+                  <span>
+                    {photoUploadFiles.length === 0
+                      ? 'Scegli una o più foto dal dispositivo'
+                      : 'Aggiungi altre foto'}
+                  </span>
+                </button>
+
+                {photoUploadFiles.length > 0 && (
+                  <div className="mt-2 max-h-28 overflow-y-auto space-y-1 pr-1">
+                    {photoUploadFiles.map((file, idx) => (
+                      <div
+                        key={`${file.name}-${file.size}-${idx}`}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#F6F1E7]/60 border border-[#DFD0B2] text-xs text-[#1D2C43]"
+                      >
+                        <span className="truncate font-medium">{file.name}</span>
+                        <button
+                          type="button"
+                          disabled={photoUploadSaving}
+                          onClick={() =>
+                            setPhotoUploadFiles((prev) =>
+                              prev.filter((_, itemIdx) => itemIdx !== idx)
+                            )
+                          }
+                          className="text-slate-500 hover:text-[#7F1D2C] shrink-0 cursor-pointer disabled:opacity-40"
+                          aria-label={`Rimuovi ${file.name}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="photo-visit-date"
+                    className="block text-xs font-bold text-slate-700 mb-1"
+                  >
+                    Data *
+                  </label>
+                  <input
+                    id="photo-visit-date"
+                    type="text"
+                    inputMode="numeric"
+                    value={photoUploadDate}
+                    onChange={(e) => handlePhotoDateInput(e.target.value)}
+                    placeholder="GG/MM/AAAA"
+                    maxLength={10}
+                    disabled={photoUploadSaving}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="photo-body-site"
+                    className="block text-xs font-bold text-slate-700 mb-1"
+                  >
+                    Sede anatomica *
+                  </label>
+                  <input
+                    id="photo-body-site"
+                    type="text"
+                    value={photoUploadBodySite}
+                    onChange={(e) => setPhotoUploadBodySite(e.target.value)}
+                    placeholder="Es: Dorso, Spalla dx, Viso..."
+                    maxLength={140}
+                    disabled={photoUploadSaving}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] font-medium focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="photo-notes"
+                  className="block text-xs font-bold text-slate-700 mb-1"
+                >
+                  Note
+                </label>
+                <textarea
+                  id="photo-notes"
+                  rows={2}
+                  value={photoUploadNotes}
+                  onChange={(e) => setPhotoUploadNotes(e.target.value)}
+                  maxLength={1000}
+                  disabled={photoUploadSaving}
+                  className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs text-[#1D2C43] focus:outline-none focus:ring-2 focus:ring-[#AE9260]/40 focus:border-[#AE9260] resize-y"
+                />
+              </div>
+
+              {photoUploadError && (
+                <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-[#7F1D2C]">
+                  {photoUploadError}
+                </div>
+              )}
+
+              {photoUploadProgress && (
+                <div className="flex items-center gap-2 text-xs font-medium text-[#1D2C43] bg-[#F6F1E7] border border-[#DFD0B2] rounded-lg px-3 py-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#9C8050]" />
+                  <span>{photoUploadProgress}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={photoUploadSaving}
+                  onClick={() => setShowPhotoUploadModal(false)}
+                  className="px-3.5 py-2 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Annulla
+                </button>
+                <button
+                  type="submit"
+                  disabled={photoUploadSaving}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1D2C43] hover:bg-[#253A59] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {photoUploadSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C8AC74]" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5 text-[#C8AC74]" />
+                  )}
+                  <span>
+                    {photoUploadSaving ? 'Caricamento...' : 'Carica nell’Archivio'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 4F. LIGHTBOX A SCHERMO INTERO (Archivio Fotografico)           */}
+      {/* ============================================================== */}
+      {lightboxPhotoId && activeDirPatient && (() => {
+        const currentPhotos = photosByPatient[activeDirPatient.id] || [];
+        const currentIndex = currentPhotos.findIndex((p) => p.id === lightboxPhotoId);
+        const activePhoto = currentIndex >= 0 ? currentPhotos[currentIndex] : null;
+        if (!activePhoto) return null;
+
+        return (
+          <div className="no-print fixed inset-0 z-[70] bg-slate-950/95 text-white flex flex-col">
+            {/* Barra Superiore Lightbox */}
+            <div className="px-4 sm:px-6 py-3 bg-slate-900/90 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[#C8AC74] truncate">
+                  {activeDirPatient.fullName}
+                  {currentPhotos.length > 1 && (
+                    <span className="text-slate-400 font-normal ml-2">
+                      ({currentIndex + 1} / {currentPhotos.length})
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm font-semibold text-white truncate">
+                  {activePhoto.body_site || 'Sede non indicata'} ·{' '}
+                  <span className="font-mono text-xs text-slate-300">
+                    {formatItalianDate(activePhoto.visit_date)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setLightboxZoomed((prev) => !prev)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold cursor-pointer transition-colors"
+                  title={lightboxZoomed ? 'Riduci zoom' : 'Ingrandisci immagine'}
+                >
+                  {lightboxZoomed ? (
+                    <>
+                      <ZoomOut className="w-4 h-4 text-[#C8AC74]" />
+                      <span className="hidden sm:inline">Adatta</span>
+                    </>
+                  ) : (
+                    <>
+                      <ZoomIn className="w-4 h-4 text-[#C8AC74]" />
+                      <span className="hidden sm:inline">Zoom</span>
+                    </>
+                  )}
+                </button>
+
+                {isMedico && (
+                  <button
+                    type="button"
+                    disabled={deletingPhotoId === activePhoto.id}
+                    onClick={() => handleDeletePatientPhoto(activePhoto)}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                      confirmPhotoDeleteId === activePhoto.id
+                        ? 'bg-[#7F1D2C] hover:bg-[#992436] text-white'
+                        : 'bg-white/10 hover:bg-[#7F1D2C]/80 text-rose-200 hover:text-white'
+                    }`}
+                  >
+                    {deletingPhotoId === activePhoto.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {confirmPhotoDeleteId === activePhoto.id
+                        ? 'Conferma eliminazione?'
+                        : 'Elimina foto'}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLightboxPhotoId('');
+                    setLightboxZoomed(false);
+                    setConfirmPhotoDeleteId('');
+                  }}
+                  className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                  aria-label="Chiudi anteprima foto"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Area Immagine Centrale */}
+            <div className="flex-1 min-h-0 relative flex overflow-auto p-4 sm:p-6">
+              {currentPhotos.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prev =
+                      currentPhotos[(currentIndex - 1 + currentPhotos.length) % currentPhotos.length];
+                    setLightboxPhotoId(prev.id);
+                    setLightboxZoomed(false);
+                    setConfirmPhotoDeleteId('');
+                  }}
+                  className="fixed left-3 sm:left-5 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white border border-white/15 cursor-pointer"
+                  aria-label="Foto precedente"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+              )}
+
+              {activePhoto.signedUrl ? (
+                <img
+                  src={activePhoto.signedUrl}
+                  alt={`${activePhoto.body_site} - ${formatItalianDate(activePhoto.visit_date)}`}
+                  onClick={() => setLightboxZoomed((prev) => !prev)}
+                  className={
+                    lightboxZoomed
+                      ? 'max-w-none max-h-none min-w-[125%] h-auto m-auto cursor-zoom-out rounded shadow-2xl'
+                      : 'max-w-full max-h-full object-contain m-auto cursor-zoom-in rounded shadow-2xl'
+                  }
+                />
+              ) : (
+                <div className="m-auto text-xs text-slate-300">
+                  Impossibile caricare l&apos;immagine dal bucket privato.
+                </div>
+              )}
+
+              {currentPhotos.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = currentPhotos[(currentIndex + 1) % currentPhotos.length];
+                    setLightboxPhotoId(next.id);
+                    setLightboxZoomed(false);
+                    setConfirmPhotoDeleteId('');
+                  }}
+                  className="fixed right-3 sm:right-5 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white border border-white/15 cursor-pointer"
+                  aria-label="Foto successiva"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+
+            {/* Footer Metadati Lightbox */}
+            <div className="px-4 sm:px-6 py-3 bg-slate-900/90 border-t border-white/10 shrink-0">
+              <div className="max-w-4xl mx-auto flex flex-wrap items-start gap-x-6 gap-y-2 text-xs">
+                <div>
+                  <span className="text-slate-400 uppercase tracking-wider text-[10px] block">
+                    Data scatto
+                  </span>
+                  <span className="font-semibold text-white">
+                    {formatItalianDate(activePhoto.visit_date) || 'Non indicata'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 uppercase tracking-wider text-[10px] block">
+                    Sede anatomica
+                  </span>
+                  <span className="font-semibold text-white">
+                    {activePhoto.body_site || 'Non indicata'}
+                  </span>
+                </div>
+                {activePhoto.notes && (
+                  <div className="flex-1 min-w-[200px]">
+                    <span className="text-slate-400 uppercase tracking-wider text-[10px] block">
+                      Note
+                    </span>
+                    <p className="text-slate-200 whitespace-pre-wrap">
+                      {activePhoto.notes}
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
           </div>
